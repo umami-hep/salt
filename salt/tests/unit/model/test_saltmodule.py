@@ -20,7 +20,7 @@ from salt.graph.errors import ConfigError, NonFiniteError
 from salt.graph.spec import IO, Mode
 from salt.model.base import ModuleGroup, SaltModelModule
 from salt.model.modules import GlobalAttentionPooling, KinematicWeight
-from salt.model.modules.losses import LossGLS, LossSum
+from salt.model.modules.losses import LossDWA, LossGLS, LossSum
 from salt.model.modules.tasks import ClassificationTaskModule
 from salt.outputs import RunTaskOutput
 from salt.model.saltmodule import CKPT_KEY, SaltModule, _expand_module_groups, _upstream
@@ -315,6 +315,21 @@ class TestFit:
         for stage in ("train", "val"):
             weights = [metrics[f"{stage}/{task}_gls_weight"] for task in TASKS]
             assert all(torch.isfinite(w) and w >= 0.5 / len(TASKS) - 1e-6 for w in weights)
+
+    def test_dwa_weights_derived_and_logged(self, data):
+        """Under LossDWA the third epoch trains with derived weights, logged per task."""
+        modules = build_gn2v2_modules(data["nd"])
+        for task in ("track_origin", "track_vertexing"):
+            modules[task].weight = 1.0
+        modules["loss"] = LossDWA()
+        model = SaltModule(modules, lrs=LRS)
+        trainer = make_trainer(max_epochs=3)
+        trainer.fit(model, build_datamodule(data))
+        metrics = trainer.callback_metrics
+        weights = [metrics[f"train/{task}_dwa_weight"].item() for task in TASKS]
+        assert sum(weights) == pytest.approx(len(TASKS), rel=1e-5)
+        assert any(w != pytest.approx(1.0) for w in weights)
+        assert not model.net["loss"].prev2.isnan().any()
 
     def test_plans_compiled_and_bound(self, fitted):
         model = fitted["model"]
