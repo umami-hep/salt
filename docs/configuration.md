@@ -384,6 +384,25 @@ model:
           update_edges: true
 ```
 
+Edge features are not normalised by the `norm_dict`. Set `edge_norm` in the edge constructor to standardise each edge feature with a fixed mean and standard deviation (one entry per feature is required).
+Compute these over the valid pairs with i ≠ j only: self pairs and padded pairs come out of the edge feature calculation as 0 and would bias the values.
+Set `remove_self_pairs` in the model to zero the embedded self pairs (i, i) after the `edge_init_nets`, as `remove_self_pair` in ParT:
+
+```yaml
+data:
+  edge_constructors:
+    - input_name: tracks
+      edge_features: [dR, kt]
+      edge_norm:
+        dR: {mean: 0.35, std: 0.66}
+        kt: {mean: 2.00, std: 2.76}
+
+model:
+  model:
+    init_args:
+      remove_self_pairs: true
+```
+
 #### Heterogeneous Models
 If multiple input types are provided, separate initialiser networks should be provided for each input type.
 An example using both track and electron input types is provided below:

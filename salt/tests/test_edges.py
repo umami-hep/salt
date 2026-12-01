@@ -2,7 +2,9 @@ import math
 
 import pytest
 import torch
+from torch import nn
 
+from salt.models import EdgeConstructor, GlobalAttentionPooling, SaltModel
 from salt.models.attention import EdgeAttention
 from salt.models.transformer import EncoderLayer, NormResidual, Transformer
 from salt.utils.edge_features import calculate_edge_features, check_edge_config
@@ -304,6 +306,68 @@ def test_edge_updates():
 
     _, edges_out = net(x, edge_x=edges)
     assert torch.all(edges == edges_out)
+
+
+def test_edge_constructor_edge_norm() -> None:
+    """edge_norm standardises each edge feature and needs an entry for every feature."""
+    variables = {"tracks": ["pt", "eta", "phi"]}
+    norm = {"dR": {"mean": 0.5, "std": 2.0}, "z": {"mean": -1.0, "std": 0.5}}
+    inputs = {"tracks": torch.rand(2, 4, 3)}
+    raw = EdgeConstructor("tracks", ["dR", "z"], variables)(dict(inputs))
+    normed = EdgeConstructor("tracks", ["dR", "z"], variables, edge_norm=norm)(dict(inputs))
+    expected = (raw["_edge_features_tracks"] - torch.tensor([0.5, -1.0])) / torch.tensor([2.0, 0.5])
+    torch.testing.assert_close(normed["_edge_features_tracks"], expected)
+    with pytest.raises(ValueError, match="Missing edge_norm"):
+        EdgeConstructor("tracks", ["dR", "z", "kt"], variables, edge_norm=norm)
+    with pytest.raises(ValueError, match="Non-finite or zero"):
+        EdgeConstructor("tracks", ["dR"], variables, edge_norm={"dR": {"mean": 0.0, "std": 0.0}})
+    with pytest.raises(ValueError, match="Non-finite or zero"):
+        bad = {"dR": {"mean": float("nan"), "std": 1.0}}
+        EdgeConstructor("tracks", ["dR"], variables, edge_norm=bad)
+
+
+class _CaptureEdges(nn.Module):
+    def forward(self, xs, pad_mask=None, inputs=None, edge_x=None):
+        self.edge_x = edge_x
+        return xs["tracks"]
+
+
+@pytest.mark.parametrize("remove_self_pairs", [False, True])
+def test_saltmodel_remove_self_pairs(remove_self_pairs: bool) -> None:
+    """remove_self_pairs zeros the embedded self pairs and keeps the other pairs."""
+    variables = {"tracks": ["pt", "eta", "phi"], "_edge_features_tracks": ["dR", "z"], "jets": []}
+    init = {"variables": variables, "global_object": "jets", "attach_global": False}
+    dense = {"output_size": 4, "hidden_layers": [4]}
+    edge_name = "_edge_features_tracks"
+    encoder = _CaptureEdges()
+    model = SaltModel(
+        init_nets=[{"input_name": "tracks", "dense_config": dict(dense), **init}],
+        edge_init_nets=[{"input_name": edge_name, "dense_config": dict(dense), **init}],
+        tasks=nn.ModuleList(),
+        encoder=encoder,
+        pool_net=GlobalAttentionPooling(input_size=4),
+        remove_self_pairs=remove_self_pairs,
+    )
+    inputs = {"tracks": torch.rand(2, 5, 3)}
+    inputs = EdgeConstructor("tracks", ["dR", "z"], variables)(inputs)
+    model(inputs, pad_masks={"tracks": torch.zeros(2, 5, dtype=torch.bool)})
+    diag = torch.diagonal(encoder.edge_x, dim1=1, dim2=2)
+    off_diag = encoder.edge_x[:, 0, 1]
+    assert torch.all(diag == 0) == remove_self_pairs
+    assert torch.any(off_diag != 0)
+
+
+def test_saltmodel_remove_self_pairs_needs_edge_init_nets() -> None:
+    """remove_self_pairs without edge_init_nets raises."""
+    variables = {"tracks": ["pt"], "jets": []}
+    init = {"variables": variables, "global_object": "jets", "attach_global": False}
+    with pytest.raises(ValueError, match="remove_self_pairs needs edge_init_nets"):
+        SaltModel(
+            init_nets=[{"input_name": "tracks", "dense_config": {"output_size": 4}, **init}],
+            tasks=nn.ModuleList(),
+            pool_net=GlobalAttentionPooling(input_size=4),
+            remove_self_pairs=True,
+        )
 
 
 def test_edge_features_dphi_wrap_symmetric() -> None:

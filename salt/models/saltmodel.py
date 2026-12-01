@@ -44,6 +44,14 @@ class SaltModel(nn.Module):
     featurewise_nets : list[dict] | None, optional
         Keyword arguments for featurewise transformation networks that
         perform per-feature scaling and biasing. The default is ``None``.
+    remove_self_pairs : bool, optional
+        Set the embedded edge features of the self pairs (i, i) to zero.
+        The default is ``False``.
+
+    Raises
+    ------
+    ValueError
+        If ``remove_self_pairs`` is set without ``edge_init_nets``.
     """
 
     def __init__(
@@ -56,6 +64,7 @@ class SaltModel(nn.Module):
         pool_net: Pooling | None = None,
         merge_dict: dict[str, list[str]] | None = None,
         featurewise_nets: list[dict] | None = None,
+        remove_self_pairs: bool = False,
     ):
         super().__init__()
 
@@ -79,6 +88,9 @@ class SaltModel(nn.Module):
             self.init_nets = nn.ModuleList([InitNet(**init_net) for init_net in init_nets])
             self.edge_init_nets = None
 
+        if remove_self_pairs and not edge_init_nets:
+            raise ValueError("remove_self_pairs needs edge_init_nets.")
+        self.remove_self_pairs = remove_self_pairs
         self.tasks = tasks
         self.encoder = encoder
         self.mask_decoder = mask_decoder
@@ -129,7 +141,11 @@ class SaltModel(nn.Module):
             xs[init_net.input_name] = init_net(inputs)
 
         if self.edge_init_nets:
-            kwargs["edge_x"] = self.edge_init_nets[0](inputs)
+            edge_x = self.edge_init_nets[0](inputs)
+            if self.remove_self_pairs:
+                eye = torch.eye(edge_x.shape[1], dtype=edge_x.dtype, device=edge_x.device)
+                edge_x = edge_x * (1 - eye)[None, :, :, None]
+            kwargs["edge_x"] = edge_x
 
         # merge multiple streams if requested
         if isinstance(self.merge_dict, dict):
