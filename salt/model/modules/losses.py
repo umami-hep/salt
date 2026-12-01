@@ -1,4 +1,4 @@
-"""LossSum and LossGLS loss-combination GraphModules."""
+"""LossSum, LossGLS and LossDWA loss-combination GraphModules."""
 
 from __future__ import annotations
 
@@ -227,20 +227,7 @@ class LossGLS(LossSum):
         without a numeric ``weight`` attribute are ignored. Raises
         `ConfigError` naming each offending task.
         """
-        offenders = {
-            name: float(module.weight)
-            for name, module in modules.items()
-            if not isinstance(module, LossSum)
-            # duck-typed numeric check: LossSum carries `weights` (a dict), not
-            # `weight`, and is excluded above regardless
-            and isinstance(getattr(module, "weight", None), (int, float))
-            and float(module.weight) != 1.0
-        }
-        if offenders:
-            raise ConfigError(
-                f"LossGLS: GLS does not utilise task weights — set all task weights to 1.0, "
-                f"got {offenders} (v1 modelwrapper.py:139-142)"
-            )
+        _reject_task_weights(modules, "LossGLS: GLS")
 
     def declare_io(self, mode: Mode) -> IO:
         """As `LossSum`, plus one ``diag.<task>_gls_weight`` per summed loss (TRAINING only)."""
@@ -249,7 +236,7 @@ class LossGLS(LossSum):
             return io
         assert self._loss_keys is not None
         weight = TensorSpec(shape=(), kind="meta", modes=Mode.TRAINING)
-        diag = {_gls_weight_key(key): weight for key in self._active or self._loss_keys}
+        diag = {_diag_key(key, "gls"): weight for key in self._active or self._loss_keys}
         return IO(
             requires=io.requires, produces=unflatten_spec({**flatten_spec(io.produces), **diag})
         )
@@ -276,14 +263,183 @@ class LossGLS(LossSum):
                 weights = weights.clamp_min(self.gls_weight_floor / len(keys))
             # a zero task loss keeps the geometric mean's total of 0, with zero gradients
             weights = torch.where(geo_mean == 0, 0.0, weights)
-        out = {_gls_weight_key(key): w for key, w in zip(keys, weights, strict=True)}
+        out = {_diag_key(key, "gls"): w for key, w in zip(keys, weights, strict=True)}
         out["loss.total"] = (weights * losses).sum()
         return out
 
 
-def _gls_weight_key(loss_key: str) -> str:
-    """The ``diag.`` key of a loss key's GLS weight."""
-    return f"diag.{loss_key.removeprefix('losses.')}_gls_weight"
+class LossDWA(LossSum):
+    """Dynamic weight averaging (DWA) of per-task losses -> ``loss.total``.
+
+    Each task's weight follows how its loss changed over the last two training
+    epochs (Liu et al., https://arxiv.org/abs/1803.10704):
+    ``w_i = n * softmax(r_i / T)`` with ``r_i = L_i(t-1) / L_i(t-2)``, so a task
+    whose loss falls slowly, or rises, gets more weight. The weights sum to ``n``
+    and are fixed within an epoch; the first two epochs, and the first two of
+    every stage that changes the active losses, use uniform weights. As in the
+    paper the ratios are unbounded, so a loss that jumps by orders of magnitude
+    can take most of the weight. The epoch means are averaged over all ranks.
+
+    The loss history lives in buffers, so a checkpoint saves and restores it.
+    The weights are published as ``diag.<task>_dwa_weight`` for logging. Like
+    `LossGLS`, per-loss and per-task weights must be 1.0.
+    """
+
+    def __init__(
+        self,
+        losses: Sequence[str] | None = None,
+        weights: Mapping[str, float] | None = None,
+        dwa_temperature: float = 2.0,
+    ) -> None:
+        """Capture config; reject any per-loss weight (DWA sets its own).
+
+        Parameters
+        ----------
+        losses : Sequence[str] | None, optional
+            Explicit loss keys (``"losses.<task>"`` or bare task names), by
+            default None (auto-collected, as for `LossSum`).
+        weights : Mapping[str, float] | None, optional
+            Accepted only for parity with the `LossSum` signature: any entry
+            != 1.0 is rejected.
+        dwa_temperature : float, optional
+            Softmax temperature ``T``; larger values keep the weights closer to
+            uniform. By default 2.0, as in the paper.
+
+        Raises
+        ------
+        ConfigError
+            If any configured weight is not 1.0, or `dwa_temperature` is not positive.
+        """
+        super().__init__(losses=losses, weights=weights)
+        if dwa_temperature <= 0.0:
+            raise ConfigError(f"LossDWA: dwa_temperature must be > 0, got {dwa_temperature}")
+        self.dwa_temperature = float(dwa_temperature)
+        if bad := {k: v for k, v in self.weights.items() if v != 1.0}:
+            raise ConfigError(
+                f"LossDWA: per-loss weights are not utilised by DWA — got {bad}; set all "
+                "weights to 1.0, or use LossSum for a weighted sum"
+            )
+
+    @staticmethod
+    def check_task_weights(modules: Mapping[str, GraphModule]) -> None:
+        """Raise `ConfigError` unless every loss-producing task has ``weight == 1.0``."""
+        _reject_task_weights(modules, "LossDWA: DWA")
+
+    def _set_loss_keys(self, keys: tuple[str, ...]) -> None:
+        """Fix the loss keys and size the history buffers to them."""
+        super()._set_loss_keys(keys)
+        n = len(keys)
+        # the epoch means of the last two epochs (NaN = none yet), the weights derived
+        # from them, and the active losses they were derived for
+        self.register_buffer("prev", torch.full((n,), float("nan")))
+        self.register_buffer("prev2", torch.full((n,), float("nan")))
+        self.register_buffer("dwa_weights", torch.ones(n))
+        self.register_buffer("history_active", torch.zeros(n, dtype=torch.bool))
+        # this epoch's running loss sums; a resumed epoch starts them again
+        self.register_buffer("active", torch.ones(n, dtype=torch.bool), persistent=False)
+        self.register_buffer("epoch_sums", torch.zeros(n), persistent=False)
+        self.register_buffer("epoch_steps", torch.zeros(()), persistent=False)
+
+    def set_active(self, keys: tuple[str, ...] | None) -> None:
+        """As `LossSum`; a changed active set also restarts this epoch's sums."""
+        super().set_active(keys)
+        assert self._loss_keys is not None
+        active = torch.tensor([key in (keys or self._loss_keys) for key in self._loss_keys])
+        if not torch.equal(active, self.active.cpu()):
+            self.active.copy_(active)
+            self.epoch_sums.zero_()
+            self.epoch_steps.zero_()
+
+    def declare_io(self, mode: Mode) -> IO:
+        """As `LossSum`, plus one ``diag.<task>_dwa_weight`` per summed loss (TRAINING only)."""
+        io = super().declare_io(mode)
+        if not (mode & Mode.TRAINING):
+            return io
+        assert self._loss_keys is not None
+        weight = TensorSpec(shape=(), kind="meta", modes=Mode.TRAINING)
+        diag = {_diag_key(key, "dwa"): weight for key in self._active or self._loss_keys}
+        return IO(
+            requires=io.requires, produces=unflatten_spec({**flatten_spec(io.produces), **diag})
+        )
+
+    def forward(self, b: Bundle, mode: Mode) -> dict[str, Tensor]:
+        """Weight the loss leaves by this epoch's DWA weights; FIT also accumulates them."""
+        assert self._loss_keys is not None, "forward before declare_io narrowing"
+        keys = self._active or self._loss_keys
+        index = torch.tensor(
+            [self._loss_keys.index(key) for key in keys], device=self.active.device
+        )
+        losses = torch.stack([b.get(key) for key in keys])
+        # weights derived for another set of active losses do not apply: uniform until rederived
+        current = (self.history_active == self.active).all()
+        weights = torch.where(current, self.dwa_weights[index], 1.0)
+        if mode is Mode.FIT:
+            with torch.no_grad():
+                self.epoch_sums.index_add_(0, index, losses.detach().to(self.epoch_sums.dtype))
+                self.epoch_steps += 1
+        out = {_diag_key(key, "dwa"): w for key, w in zip(keys, weights, strict=True)}
+        out["loss.total"] = (weights * losses).sum()
+        return out
+
+    def epoch_end(self) -> None:
+        """Roll the history forward with this epoch's mean losses and rederive the weights.
+
+        Raises
+        ------
+        RuntimeError
+            If a previous epoch's mean loss is not positive, so no ratio exists.
+        """
+        if not self.epoch_steps:
+            return
+        with torch.no_grad():
+            totals = torch.cat([self.epoch_sums, self.epoch_steps.reshape(1)])
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                dist.all_reduce(totals)
+            means = totals[:-1] / totals[-1]
+            self.epoch_sums.zero_()
+            self.epoch_steps.zero_()
+            if not torch.equal(self.history_active, self.active):
+                # a stage changed the active losses: their history starts over
+                self.prev.fill_(float("nan"))
+                self.history_active.copy_(self.active)
+            self.prev2.copy_(self.prev)
+            self.prev.copy_(means.where(self.active, float("nan")))
+            active = self.active
+            if self.prev2[active].isnan().any():
+                self.dwa_weights.fill_(1.0)
+                return
+            if (self.prev2[active] <= 0).any():
+                raise RuntimeError(
+                    f"LossDWA {self.name!r}: DWA needs positive task losses to form the loss "
+                    f"ratio, got epoch means {self.prev2[active].tolist()}"
+                )
+            ratios = self.prev[active] / self.prev2[active]
+            weights = int(active.sum()) * torch.softmax(ratios / self.dwa_temperature, dim=0)
+            self.dwa_weights.fill_(1.0)
+            self.dwa_weights[active] = weights
+
+
+def _reject_task_weights(modules: Mapping[str, GraphModule], owner: str) -> None:
+    """Raise `ConfigError` naming every loss-producing task whose ``weight`` is not 1.0."""
+    offenders = {
+        name: float(module.weight)
+        for name, module in modules.items()
+        if not isinstance(module, LossSum)
+        # duck-typed numeric check: LossSum carries `weights` (a dict), not
+        # `weight`, and is excluded above regardless
+        and isinstance(getattr(module, "weight", None), (int, float))
+        and float(module.weight) != 1.0
+    }
+    if offenders:
+        raise ConfigError(
+            f"{owner} does not utilise task weights — set all task weights to 1.0, "
+            f"got {offenders} (v1 modelwrapper.py:139-142)"
+        )
+
+
+def _diag_key(loss_key: str, kind: str) -> str:
+    """The ``diag.`` key of a loss key's `kind` (``gls``/``dwa``) weight."""
+    return f"diag.{loss_key.removeprefix('losses.')}_{kind}_weight"
 
 
 def _loss_key(key: str) -> str:

@@ -18,7 +18,7 @@ from salt.model.modules.class_weight import ClassWeight
 from salt.model.modules.edge_embed import EdgeEmbed, EdgeFeatures
 from salt.model.modules.iterative_reweighting import IterativeReweighting
 from salt.model.modules.kinematic_weight import KinematicWeight
-from salt.model.modules.losses import LossGLS, LossSum
+from salt.model.modules.losses import LossDWA, LossGLS, LossSum
 from salt.model.modules.maskdecoder import MaskDecoder
 from salt.model.modules.maskformer_matched_loss import MaskFormerMatchedLoss
 from salt.model.modules.norm import MaskedInputNormaliser, Normaliser
@@ -47,6 +47,7 @@ __all__ = [
     "GlobalAttentionPooling",
     "IterativeReweighting",
     "KinematicWeight",
+    "LossDWA",
     "LossGLS",
     "LossSum",
     "MaskDecoder",

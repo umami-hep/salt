@@ -12,6 +12,7 @@ from salt.graph.errors import ConfigError
 from salt.graph.planner import compile_plan
 from salt.graph.spec import IO, Mode, TensorSpec, flatten_spec, unflatten_spec
 from salt.model.modules import (
+    LossDWA,
     LossGLS,
     LossSum,
 )
@@ -363,6 +364,168 @@ class TestLossGLSWeights:
         out = _gls_outputs(loss, _tensors({"a": 2.0, "b": 5.0, "c": 8.0}))
         assert out["loss.total"].item() == pytest.approx(4.0)
         assert set(out) == produced
+
+
+DWA_TASKS = ["jets_classification", "track_origin", "track_vertexing"]
+FLAT = dict.fromkeys(DWA_TASKS, 1.0)
+DIVERGING = {"jets_classification": 2.0, "track_origin": 0.5, "track_vertexing": 0.5}
+
+
+def _dwa(temperature: float = 2.0, losses: list[str] | None = None) -> LossDWA:
+    loss = LossDWA(losses=losses or DWA_TASKS, dwa_temperature=temperature)
+    loss.name = "loss"
+    loss.set_active(None)
+    return loss
+
+
+def _run_epoch(loss: LossDWA, vals: dict[str, float], steps: int = 3) -> None:
+    for _ in range(steps):
+        _gls_outputs(loss, _tensors(vals))
+    loss.epoch_end()
+
+
+def _dwa_weights(loss: LossDWA, vals: dict[str, float] = FLAT) -> dict[str, float]:
+    b = Bundle()
+    for key, value in _tensors(vals).items():
+        b.set(f"losses.{key}", value)
+    out = loss(b, Mode.VAL)
+    return {
+        k.removeprefix("diag.").removesuffix("_dwa_weight"): v.item()
+        for k, v in out.items()
+        if k.startswith("diag.")
+    }
+
+
+class TestLossDWA:
+    """`LossDWA` — main's !452 tests, on the module."""
+
+    def test_first_two_epochs_are_uniform(self):
+        loss = _dwa()
+        assert _gls_forward(loss, _tensors(DIVERGING)).item() == pytest.approx(3.0)
+        _run_epoch(loss, FLAT)
+        assert _dwa_weights(loss) == dict.fromkeys(DWA_TASKS, 1.0)
+
+    def test_weights_appear_after_two_epochs_and_sum_to_n(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, {"jets_classification": 0.9, "track_origin": 0.5, "track_vertexing": 0.8})
+        weights = _dwa_weights(loss)
+        assert set(weights) == set(DWA_TASKS)
+        assert len(set(weights.values())) == 3
+        assert sum(weights.values()) == pytest.approx(len(DWA_TASKS))
+
+    def test_worsening_task_gains_weight(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, DIVERGING)
+        weights = _dwa_weights(loss)
+        # the inverse of GLS: the task that got worse is up-weighted, not abandoned
+        assert weights["jets_classification"] > 1.0 > weights["track_origin"]
+
+    def test_matches_the_paper_formula(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, DIVERGING)
+        ratios = torch.tensor([DIVERGING[k] / FLAT[k] for k in DWA_TASKS])
+        expected = len(DWA_TASKS) * torch.softmax(ratios / 2.0, dim=0)
+        assert list(_dwa_weights(loss).values()) == pytest.approx(expected.tolist())
+
+    def test_higher_temperature_flattens_weights(self):
+        def spread(temperature):
+            loss = _dwa(temperature)
+            _run_epoch(loss, FLAT)
+            _run_epoch(loss, DIVERGING)
+            values = _dwa_weights(loss).values()
+            return max(values) - min(values)
+
+        assert spread(10.0) < spread(0.5)
+
+    def test_weights_are_applied_and_gradients_follow(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, DIVERGING)
+        weights = _dwa_weights(loss)
+        vals = {"jets_classification": 1.0, "track_origin": 2.0, "track_vertexing": 3.0}
+        inputs = _tensors(vals, requires_grad=True)
+        total = _gls_forward(loss, inputs)
+        assert total.item() == pytest.approx(sum(weights[k] * v for k, v in vals.items()))
+        total.backward()
+        for k in DWA_TASKS:
+            assert inputs[k].grad.item() == pytest.approx(weights[k])
+
+    def test_validation_does_not_accumulate(self):
+        loss = _dwa()
+        _dwa_weights(loss)
+        assert loss.epoch_steps.item() == 0
+
+    def test_state_survives_a_checkpoint_round_trip(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, DIVERGING)
+        fresh = _dwa()
+        fresh.load_state_dict(loss.state_dict())
+        assert _dwa_weights(fresh) == _dwa_weights(loss)
+        _run_epoch(loss, FLAT)
+        _run_epoch(fresh, FLAT)
+        assert _dwa_weights(fresh) == _dwa_weights(loss)
+
+    def test_a_stage_change_restarts_the_history(self):
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        _run_epoch(loss, DIVERGING)
+        active = ("losses.jets_classification", "losses.track_origin")
+        loss.set_active(active)
+        # weights from the previous stage do not apply to the new set of losses
+        assert set(_dwa_weights(loss, DIVERGING).values()) == {1.0}
+        _run_epoch(loss, DIVERGING)
+        assert set(_dwa_weights(loss, DIVERGING).values()) == {1.0}
+        _run_epoch(loss, FLAT)
+        weights = _dwa_weights(loss, FLAT)
+        assert set(weights) == {"jets_classification", "track_origin"}
+        assert sum(weights.values()) == pytest.approx(2.0)
+        assert weights["jets_classification"] < weights["track_origin"]
+
+    def test_zero_previous_loss_is_rejected(self):
+        # dividing by it would hand that task the whole weight budget and starve the rest
+        loss = _dwa()
+        _run_epoch(loss, {"jets_classification": 0.0, "track_origin": 1.0, "track_vertexing": 1.0})
+        with pytest.raises(RuntimeError, match="positive task losses"):
+            _run_epoch(loss, FLAT)
+
+    def test_epoch_means_are_shared_across_ranks(self, monkeypatch):
+        # the other rank sees the same number of steps and these losses
+        other = dict(DIVERGING, jets_classification=4.0)
+        steps = 3
+        reduced = torch.tensor([*(steps * v for v in other.values()), steps])
+
+        loss = _dwa()
+        _run_epoch(loss, FLAT)
+        for _ in range(steps):
+            _gls_outputs(loss, _tensors(DIVERGING))
+        monkeypatch.setattr(losses_mod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(losses_mod.dist, "get_world_size", lambda: 2)
+        monkeypatch.setattr(losses_mod.dist, "all_reduce", lambda t: t.add_(reduced))
+        loss.epoch_end()
+        monkeypatch.undo()
+
+        ref = _dwa()
+        _run_epoch(ref, FLAT)
+        _run_epoch(ref, {k: (DIVERGING[k] + other[k]) / 2 for k in DWA_TASKS})
+        assert _dwa_weights(loss) == pytest.approx(_dwa_weights(ref))
+
+    def test_bad_config_rejected(self):
+        with pytest.raises(ConfigError, match="dwa_temperature"):
+            LossDWA(dwa_temperature=0.0)
+        with pytest.raises(ConfigError, match="not utilised by DWA"):
+            LossDWA(losses=["a", "b"], weights={"b": 2.0})
+
+    def test_check_task_weights_rejects_weighted_task(self):
+        weighted = ClassificationTaskModule(
+            stream="jets", label="flav", class_names=["u", "b"], weight=2.0
+        )
+        weighted.name = "jets_classification"
+        with pytest.raises(ConfigError, match="LossDWA: DWA does not utilise task weights"):
+            LossDWA.check_task_weights({"jets_classification": weighted})
 
 
 class _Toy:

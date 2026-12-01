@@ -940,6 +940,39 @@ training weights are computed from the task losses averaged over all devices, so
 every device applies the same weights; validation uses each device's own losses. A task loss of exactly 0 gives a total of 0 and no
 gradients for that batch.
 
+### `salt.model.modules.LossDWA`
+
+`salt/model/modules/losses.py`
+
+| `init_arg` | Type | Default |
+|---|---|---|
+| `losses` | `Sequence[str] \| None` | `None` |
+| `weights` | `Mapping[str, float] \| None` | `None` |
+| `dwa_temperature` | `float` | `2.0` |
+
+Combines the task losses by [dynamic weight averaging](https://arxiv.org/abs/1803.10704).
+It collects the losses like `LossSum`, but rejects any `weights` entry, and any task
+`weight:`, other than `1.0`.
+
+`LossDWA` sets each task's weight from how quickly its loss came down over the last
+two epochs, so a task making slow progress, or getting worse, is given more weight
+instead of less. The weights are fixed within an epoch, sum to the number of tasks
+and are logged as `{stage}/{task}_dwa_weight`. The first two epochs have no history
+to work from and use uniform weights. How sharply the weights react is set by
+`dwa_temperature`, where larger values keep them closer to uniform:
+
+```yaml
+loss:
+  class_path: salt.model.modules.LossDWA
+  init_args:
+    dwa_temperature: 2.0 # the default, as in the paper
+```
+
+The loss history is stored in the checkpoint, so a resumed training carries on with
+the weights it had rather than starting from uniform again. When a stage of a
+`training_schedule` changes which losses are active, their history starts over, with
+two epochs of uniform weights.
+
 ### Compact reference: the remaining eleven
 
 | `class_path` | Source | `init_args` | Requires / produces / hooks |

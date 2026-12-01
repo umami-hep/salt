@@ -41,7 +41,7 @@ from salt.model.bind import (
     resolve_bind_schema,
 )
 from salt.model.checkpoint import reject_v1_and_strip_orig_mod, warm_start_from_checkpoint
-from salt.model.modules.losses import LossGLS, LossSum
+from salt.model.modules.losses import LossDWA, LossGLS, LossSum
 from salt.model.multistage_training import TrainingController
 from salt.model.mup import apply_mup_shapes, validate_mup_routing
 from salt.model.sink_prep import (
@@ -205,9 +205,9 @@ class SaltModule(lightning.LightningModule):
         for module in modules.values():
             if isinstance(module, LossSum) and not module.narrowed:
                 module.narrow(LossSum.collect_loss_keys(modules, Mode.FIT))
-            # GLS does not utilise task weights — fail loudly here, before declare_io
-            if isinstance(module, LossGLS):
-                LossGLS.check_task_weights(modules)
+            # GLS and DWA do not utilise task weights — fail loudly here, before declare_io
+            if isinstance(module, (LossGLS, LossDWA)):
+                module.check_task_weights(modules)
         if missing := [k for k in _LRS_REQUIRED if k not in lrs]:
             raise ConfigError(
                 f"lrs is missing required keys {missing} — the OneCycleLR schema is "
@@ -914,6 +914,12 @@ class SaltModule(lightning.LightningModule):
         except Exception as err:  # noqa: BLE001 - a save failure must not mask the real one
             return f"saving the batch to {path} failed ({type(err).__name__}: {err})"
         return f"batch saved to {path}"
+
+    def on_train_epoch_end(self) -> None:
+        """Call ``epoch_end`` on every loss module that has one (DWA rederives its weights)."""
+        for loss in self._loss_sums:
+            if callable(epoch_end := getattr(loss, "epoch_end", None)):
+                epoch_end()
 
     def _log_losses(self, bundle: Bundle, stage: str) -> None:
         """Log ``{stage}/loss``, ``{stage}/{task}_loss`` and every ``diag.<name>`` as
