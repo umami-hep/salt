@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -302,3 +304,13 @@ def test_edge_updates():
 
     _, edges_out = net(x, edge_x=edges)
     assert torch.all(edges == edges_out)
+
+
+def test_edge_features_dphi_wrap_symmetric() -> None:
+    """dR and absdphi are symmetric and use the wrapped dphi for pairs across phi = +-pi."""
+    x = torch.tensor([[[0.0, 3.0], [0.0, -3.0], [1.0, 0.5]]])
+    e = calculate_edge_features(x, {"eta": 0, "phi": 1}, ["dR", "absdphi"])
+    torch.testing.assert_close(e, e.transpose(1, 2))
+    wrapped = 2 * math.pi - 6.0
+    torch.testing.assert_close(e[0, 0, 1, 1], torch.tensor(wrapped))
+    torch.testing.assert_close(e[0, 0, 1, 0], torch.log(torch.tensor(wrapped)))

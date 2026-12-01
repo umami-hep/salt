@@ -354,6 +354,7 @@ It is possible to include edge features as network input, representing relationa
 - `dR` = $log(\sqrt{d\eta^2 + d\phi^2})$ (requires `phi`, `eta`)
 - `kt` = $log(min(p_T)\sqrt{d\eta^2 + d\phi^2})$ (requires `pt`)
 - `z` = $log(\frac{min(p_T)}{\Sigma(p_T)})$ (requires `pt`, `phi`, `eta`)
+- `absdphi` = $|d\phi|$ (requires `phi`, `eta`)
 - `isSelfLoop` = 1 if edge represents self-connection, 0 if not
 - `subjetIndex` = 1 if tracks are part of same subjet, 0 if not (requires `subjetIndex`)
 - `mass` = $\ln\sqrt{\left(\Sigma E\right)^2 - \left(\Sigma p_T\cos\phi\right)^2 - \left(\Sigma p_T\sin\phi\right)^2 - \left(\Sigma p_T\sinh\eta\right)^2}$ (requires `pt`, `eta`, `phi`, `energy`)
