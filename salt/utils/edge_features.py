@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-
 import torch
 
 from salt.stypes import Tensor
@@ -26,9 +24,9 @@ def check_edge_config(
         If an edge feature is not recognized or if required indices are missing.
     """
     req_vars: list[str] = []
-    needs_angular = False  # dR/kt use angular differences (eta/phi or jet-relative deta/dphi)
+    needs_angular = False  # dR/kt/absdphi use eta/phi or jet-relative deta/dphi differences
     for variable in edge_features:
-        if variable == "dR":
+        if variable in {"dR", "absdphi"}:
             needs_angular = True
         elif variable == "z":
             req_vars.extend(["pt"])
@@ -52,7 +50,7 @@ def check_edge_config(
         )
     if needs_angular and not ({"eta", "phi"} <= available or {"deta", "dphi"} <= available):
         raise ValueError(
-            "Edge features 'dR'/'kt' require either 'eta'+'phi' or 'deta'+'dphi' to be specified."
+            "Edge features 'dR'/'kt'/'absdphi' require either 'eta'+'phi' or 'deta'+'dphi'."
         )
 
 
@@ -84,14 +82,14 @@ def calculate_edge_features(
     )
 
     # intermediate quantities
-    if "dR" in variables or "kt" in variables:
+    if "dR" in variables or "kt" in variables or "absdphi" in variables:
         # pairwise dR is reference-invariant, so jet-relative deta/dphi give the same result
         eta_key = "eta" if "eta" in indices_map else "deta"
         phi_key = "phi" if "phi" in indices_map else "dphi"
         dphi = batch[:, :, indices_map[phi_key]].unsqueeze(1).expand(
             -1, batch.shape[1], -1
         ) - batch[:, :, indices_map[phi_key]].unsqueeze(2).expand(-1, -1, batch.shape[1])
-        dphi -= (dphi > math.pi).type_as(dphi) * 2 * math.pi
+        dphi = torch.atan2(torch.sin(dphi), torch.cos(dphi))
         deta = batch[:, :, indices_map[eta_key]].unsqueeze(1).expand(
             -1, batch.shape[1], -1
         ) - batch[:, :, indices_map[eta_key]].unsqueeze(2).expand(-1, -1, batch.shape[1])
@@ -122,6 +120,8 @@ def calculate_edge_features(
                 -1, batch.shape[1], -1
             ) + batch[:, :, indices_map["pt"]].unsqueeze(2).expand(-1, -1, batch.shape[1])
             ebatch[:, :, :, i] = torch.log(pt_min / pt_sum)
+        elif variable == "absdphi":
+            ebatch[:, :, :, i] = dphi.abs()
         elif variable == "isSelfLoop":
             ebatch[:, :, :, i] = (
                 torch.eye(batch.shape[1], dtype=ebatch.dtype, device=batch.device)
