@@ -303,6 +303,19 @@ class TestFit:
         per_task = sum(metrics[f"train/{task}_loss"] for task in TASKS)
         assert torch.isclose(metrics["train/loss"], per_task, atol=1e-6)
 
+    def test_gls_weights_logged(self, data):
+        """Under LossGLS each task's weight is logged as {stage}/{task}_gls_weight."""
+        modules = build_gn2v2_modules(data["nd"])
+        for task in ("track_origin", "track_vertexing"):
+            modules[task].weight = 1.0
+        modules["loss"] = LossGLS(gls_weight_floor=0.5)
+        trainer = make_trainer(max_epochs=1)
+        trainer.fit(SaltModule(modules, lrs=LRS), build_datamodule(data))
+        metrics = trainer.callback_metrics
+        for stage in ("train", "val"):
+            weights = [metrics[f"{stage}/{task}_gls_weight"] for task in TASKS]
+            assert all(torch.isfinite(w) and w >= 0.5 / len(TASKS) - 1e-6 for w in weights)
+
     def test_plans_compiled_and_bound(self, fitted):
         model = fitted["model"]
         assert {Mode.FIT, Mode.VAL} <= set(model.plans)

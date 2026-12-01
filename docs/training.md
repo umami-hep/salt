@@ -145,7 +145,7 @@ resumes.
 ### Iterated NN reweighting
 
 `salt.model.modules.IterativeReweighting` with `n_iterations: N` expands into N (prior, weight)
-pairs ([module reference](modules/model.md#compact-reference-the-remaining-twelve)). The
+pairs ([module reference](modules/model.md#compact-reference-the-remaining-eleven)). The
 `training_schedule` picks the mode: **joint** is one sample stage (`num_samples`/`frac_samples`)
 with every prior head trainable (none of them in `frozen`); **sequential** is one `num_samples`
 stage per head (`iter_1` ... `iter_N`) with every other head frozen (plus `norm` from `iter_2`

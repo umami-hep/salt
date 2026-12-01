@@ -15,6 +15,7 @@ from salt.model.modules import (
     LossGLS,
     LossSum,
 )
+from salt.model.modules import losses as losses_mod
 from salt.model.modules.tasks import (
     ClassificationTaskModule,
     RegressionTaskModule,
@@ -118,18 +119,20 @@ class TestLossGLS:
         assert total.item() != pytest.approx(10.0)
 
     @pytest.mark.parametrize("n", [1, 2, 3, 5])
-    def test_product_bitwise_equals_math_prod(self, n):
-        """The explicit loop must equal `math.prod` bit-for-bit (the compile fix)."""
+    def test_matches_math_prod(self, n):
+        """Value and gradient equal the plain ``pow(prod, 1/n)`` reference."""
         keys = [f"k{i}" for i in range(n)]
-        loss = LossGLS(losses=keys)
-        loss.name = "loss"
         generator = torch.Generator().manual_seed(4242)
-        values = [torch.rand((), generator=generator) * 9 + 0.5 for _ in keys]
-        b = Bundle()
-        for key, value in zip(keys, values, strict=True):
-            b.set(f"losses.{key}", value)
-        reference = torch.pow(math.prod(values), 1.0 / n)
-        assert torch.equal(loss(b, Mode.FIT)["loss.total"], reference)
+        values = [torch.rand((), generator=generator).double() * 9 + 0.5 for _ in keys]
+        ref_in = [v.clone().requires_grad_() for v in values]
+        new_in = [v.clone().requires_grad_() for v in values]
+        reference = torch.pow(math.prod(ref_in), 1.0 / n)
+        total = _gls_forward(LossGLS(losses=keys), dict(zip(keys, new_in, strict=True)))
+        torch.testing.assert_close(total, reference, rtol=0, atol=1e-12)
+        reference.backward()
+        total.backward()
+        for ref, got in zip(ref_in, new_in, strict=True):
+            torch.testing.assert_close(got.grad, ref.grad, rtol=0, atol=1e-12)
 
     def test_inherits_losssum_skeleton(self):
         # declare_io is the LossSum skeleton: losses.* -> loss.total (TRAINING),
@@ -138,8 +141,13 @@ class TestLossGLS:
         loss.name = "loss"
         io = loss.declare_io(Mode.FIT)
         assert set(flatten_spec(io.requires)) == {"losses.a", "losses.b"}
-        assert set(flatten_spec(io.produces)) == {"loss.total"}
+        assert set(flatten_spec(io.produces)) == {
+            "loss.total",
+            "diag.a_gls_weight",
+            "diag.b_gls_weight",
+        }
         assert not flatten_spec(loss.declare_io(Mode.TEST).requires)
+        assert not flatten_spec(loss.declare_io(Mode.TEST).produces)
 
     def test_module_weight_not_one_rejected(self):
         # GLS does not utilise weights — the per-loss weights surface is guarded
@@ -198,6 +206,163 @@ class TestLossGLS:
         # int 1 (== 1.0) and a non-numeric weight both pass cleanly
         LossGLS.check_task_weights({"t": _IntWeightTask(1)})
         LossGLS.check_task_weights({"t": _IntWeightTask("not-a-number")})
+
+
+# per-task losses from a real diverged GN3 training (epoch 6), as in main's !451 tests
+REAL_LOSSES = {
+    "jets_classification": 1.9171,
+    "track_origin": 0.6487,
+    "track_vertexing": 0.3833,
+    "track_type": 0.5895,
+    "jet_pt_regression": 0.1034,
+    "jets_bccharge": 0.6790,
+}
+
+
+def _gls_forward(loss: LossGLS, values: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Run `loss` on `values` keyed by bare task name, returning ``loss.total``."""
+    loss.name = "loss"
+    return _gls_outputs(loss, values)["loss.total"]
+
+
+def _gls_outputs(loss: LossGLS, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    b = Bundle()
+    for key, value in values.items():
+        b.set(f"losses.{key}", value)
+    return loss(b, Mode.FIT)
+
+
+def _tensors(vals: dict[str, float], requires_grad: bool = False) -> dict[str, torch.Tensor]:
+    return {
+        k: torch.tensor(v, dtype=torch.float64, requires_grad=requires_grad)
+        for k, v in vals.items()
+    }
+
+
+def _gls_weights(out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {
+        k.removeprefix("diag.").removesuffix("_gls_weight"): v
+        for k, v in out.items()
+        if k.startswith("diag.")
+    }
+
+
+class TestLossGLSWeights:
+    """The published GLS weights, the floor and the edge cases (main !451)."""
+
+    def test_weights_are_inverse_in_loss(self):
+        out = _gls_outputs(LossGLS(losses=list(REAL_LOSSES)), _tensors(REAL_LOSSES))
+        weights = _gls_weights(out)
+        assert set(weights) == set(REAL_LOSSES)
+        n = len(REAL_LOSSES)
+        for k, v in REAL_LOSSES.items():
+            torch.testing.assert_close(
+                weights[k], out["loss.total"] / (n * v), rtol=0, atol=1e-12
+            )
+        # the worst task carries the smallest weight
+        assert min(weights, key=lambda k: weights[k].item()) == "jets_classification"
+
+    def test_weights_are_detached(self):
+        out = _gls_outputs(
+            LossGLS(losses=list(REAL_LOSSES)), _tensors(REAL_LOSSES, requires_grad=True)
+        )
+        assert out["loss.total"].requires_grad
+        assert not any(w.requires_grad for w in _gls_weights(out).values())
+
+    def test_floor_lifts_only_the_starved_task(self):
+        plain = _gls_weights(_gls_outputs(LossGLS(losses=list(REAL_LOSSES)), _tensors(REAL_LOSSES)))
+        floored = _gls_weights(
+            _gls_outputs(
+                LossGLS(losses=list(REAL_LOSSES), gls_weight_floor=0.5), _tensors(REAL_LOSSES)
+            )
+        )
+        n = len(REAL_LOSSES)
+        for k in REAL_LOSSES:
+            assert floored[k].item() >= 0.5 / n - 1e-12
+            if k == "jets_classification":
+                assert floored[k].item() > plain[k].item()
+            else:
+                assert floored[k].item() == pytest.approx(plain[k].item())
+
+    def test_floor_zero_is_plain_gls(self):
+        a = _gls_forward(LossGLS(losses=list(REAL_LOSSES)), _tensors(REAL_LOSSES))
+        b = _gls_forward(
+            LossGLS(losses=list(REAL_LOSSES), gls_weight_floor=0.0), _tensors(REAL_LOSSES)
+        )
+        assert torch.equal(a, b)
+
+    def test_negative_floor_rejected(self):
+        with pytest.raises(ConfigError, match="gls_weight_floor"):
+            LossGLS(gls_weight_floor=-0.1)
+
+    def test_finite_where_the_product_underflows(self):
+        # a running product of these underflows to zero; log space must not
+        out = _gls_outputs(
+            LossGLS(losses=list(REAL_LOSSES)), _tensors(dict.fromkeys(REAL_LOSSES, 1e-40))
+        )
+        assert torch.isfinite(out["loss.total"]) and out["loss.total"] > 0
+        assert all(torch.isfinite(w) for w in _gls_weights(out).values())
+
+    def test_a_zero_loss_gives_zero_total_and_gradients(self):
+        # unlike main (NaN): v2 skips such batches on purpose, see SkipBatchesWithoutLabels
+        values = _tensors(dict(REAL_LOSSES, jet_pt_regression=0.0), requires_grad=True)
+        total = _gls_forward(LossGLS(losses=list(REAL_LOSSES), gls_weight_floor=0.5), values)
+        assert total.item() == 0.0
+        total.backward()
+        assert all(v.grad.item() == 0.0 for v in values.values())
+
+    def test_a_nan_loss_still_gives_nan(self):
+        values = _tensors(dict(REAL_LOSSES, jet_pt_regression=float("nan")))
+        assert _gls_forward(LossGLS(losses=list(REAL_LOSSES)), values).isnan()
+
+    def test_bf16_losses_get_fp32_weights(self):
+        values = {k: v.to(torch.bfloat16) for k, v in _tensors(REAL_LOSSES).items()}
+        out = _gls_outputs(LossGLS(losses=list(REAL_LOSSES)), values)
+        assert all(w.dtype == torch.float32 for w in _gls_weights(out).values())
+
+    def test_weights_are_shared_across_ranks(self, monkeypatch):
+        # a second rank whose jet classification loss is much lower than on this one
+        other = dict(REAL_LOSSES, jets_classification=0.9)
+        other_t = torch.stack(list(_tensors(other).values()))
+        monkeypatch.setattr(losses_mod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(losses_mod.dist, "get_world_size", lambda: 2)
+        monkeypatch.setattr(losses_mod.dist, "all_reduce", lambda t: t.add_(other_t))
+        local = _tensors(REAL_LOSSES, requires_grad=True)
+        out = _gls_outputs(LossGLS(losses=list(REAL_LOSSES)), local)
+        out["loss.total"].backward()
+        monkeypatch.undo()
+
+        averaged = {k: (REAL_LOSSES[k] + other[k]) / 2 for k in REAL_LOSSES}
+        ref = _gls_weights(_gls_outputs(LossGLS(losses=list(REAL_LOSSES)), _tensors(averaged)))
+        for k, weight in _gls_weights(out).items():
+            torch.testing.assert_close(weight, ref[k], rtol=0, atol=1e-12)
+            torch.testing.assert_close(local[k].grad, ref[k], rtol=0, atol=1e-12)
+
+    def test_validation_weights_stay_local(self, monkeypatch):
+        # streamed validation can give the ranks different batch counts: no collective there
+        def _fail(_):
+            raise AssertionError("all_reduce in VAL")
+
+        monkeypatch.setattr(losses_mod.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(losses_mod.dist, "get_world_size", lambda: 2)
+        monkeypatch.setattr(losses_mod.dist, "all_reduce", _fail)
+        loss = LossGLS(losses=list(REAL_LOSSES))
+        b = Bundle()
+        for key, value in _tensors(REAL_LOSSES).items():
+            b.set(f"losses.{key}", value)
+        total = loss(b, Mode.VAL)["loss.total"]
+        monkeypatch.undo()
+        assert torch.isfinite(total)
+
+    def test_only_active_losses_are_weighted(self):
+        loss = LossGLS(losses=["a", "b", "c"])
+        loss.name = "loss"
+        loss.set_active(("losses.a", "losses.c"))
+        produced = set(flatten_spec(loss.declare_io(Mode.FIT).produces))
+        assert produced == {"loss.total", "diag.a_gls_weight", "diag.c_gls_weight"}
+        out = _gls_outputs(loss, _tensors({"a": 2.0, "b": 5.0, "c": 8.0}))
+        assert out["loss.total"].item() == pytest.approx(4.0)
+        assert set(out) == produced
 
 
 class _Toy:
