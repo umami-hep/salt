@@ -10,7 +10,7 @@ import yaml
 from onnx import TensorProto, helper
 from torch import nn
 
-from salt.models import ClassificationTask, GlobalAttentionPooling, SaltModel
+from salt.models import ClassificationTask, GlobalAttentionPooling, SaltModel, Transformer
 from salt.modelwrapper import ModelWrapper
 from salt.onnx import to_onnx as to_onnx_module
 from salt.onnx.check import compare_outputs
@@ -625,6 +625,96 @@ def test_batched_standalone_export_matches_pytorch_over_padded_sweep(
         variable_map=VARIABLES,
         tasks_to_output=onnx_model.tasks_to_output,
         batched=True,
+    )
+
+
+@pytest.mark.parametrize("batched_standalone", [False, True])
+def test_edge_features_export_matches_pytorch(tmp_path, feature_map, batched_standalone):
+    """ONNX export of an edge model with edge_norm and remove_self_pairs matches PyTorch."""
+    variables = {"event": ["met", "met_phi"], "jet": ["pt", "eta", "phi"], "el": ["pt"]}
+    edge_features = ["dR", "kt", "z"]
+    model_variables = {**variables, "_edge_features_jet": edge_features}
+    norm_dict = {k: {v: {"mean": 0.0, "std": 1.0} for v in vs} for k, vs in variables.items()}
+    norm_dict_path = tmp_path / "norm_dict.yaml"
+    norm_dict_path.write_text(yaml.dump(norm_dict))
+    norm_config = {
+        "norm_dict": norm_dict_path,
+        "variables": variables,
+        "global_object": "event",
+        "input_map": INPUT_MAP,
+    }
+    edge_constructors = [
+        {
+            "input_name": "jet",
+            "edge_features": edge_features,
+            "variables": model_variables,
+            "edge_norm": {f: {"mean": 0.5, "std": 2.0} for f in edge_features},
+        }
+    ]
+    init = {"variables": model_variables, "global_object": "event", "attach_global": True}
+    model = SaltModel(
+        init_nets=[
+            {"input_name": name, "dense_config": {"output_size": 4, "hidden_layers": [4]}, **init}
+            for name in ["jet", "el"]
+        ],
+        edge_init_nets=[
+            {
+                "input_name": "_edge_features_jet",
+                "dense_config": {"output_size": 4, "hidden_layers": [4]},
+                **init,
+                "attach_global": False,
+            }
+        ],
+        encoder=Transformer(
+            embed_dim=4,
+            edge_embed_dim=4,
+            num_layers=1,
+            attn_kwargs={"num_heads": 2},
+            update_edges=True,
+        ),
+        pool_net=GlobalAttentionPooling(input_size=4),
+        tasks=nn.ModuleList([build_task("events_classification")]),
+        merge_dict={"objects": ["jet", "el"]},
+        remove_self_pairs=True,
+    )
+    onnx_model = ONNXModel(
+        model=model,
+        lrs_config=LRS_CONFIG,
+        global_object="event",
+        norm_config=norm_config,
+        edge_constructors=edge_constructors,
+        onnx_feature_map=feature_map,
+        variable_map=variables,
+        batched_standalone=batched_standalone,
+    )
+    onnx_model.eval()
+    pt_model = ModelWrapper(
+        model=model,
+        lrs_config=LRS_CONFIG,
+        global_object="event",
+        norm_config=norm_config,
+        edge_constructors=edge_constructors,
+    )
+    pt_model.eval()
+
+    onnx_path = tmp_path / "network.onnx"
+    onnx_model.to_onnx(
+        onnx_path,
+        opset_version=20,
+        input_names=onnx_model.input_names,
+        output_names=onnx_model.output_names,
+        dynamic_axes=onnx_model.dynamic_axes,
+        dynamo=False,
+    )
+    compare_outputs(
+        pt_model,
+        onnx_path,
+        global_object="event",
+        seq_names_salt=["jet", "el"],
+        seq_names_onnx=["jet_features", "el_features"],
+        variable_map=variables,
+        tasks_to_output=onnx_model.tasks_to_output,
+        batched=batched_standalone,
     )
 
 
