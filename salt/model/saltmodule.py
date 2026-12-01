@@ -916,7 +916,8 @@ class SaltModule(lightning.LightningModule):
         return f"batch saved to {path}"
 
     def _log_losses(self, bundle: Bundle, stage: str) -> None:
-        """Log ``{stage}/loss`` and ``{stage}/{task}_loss``.
+        """Log ``{stage}/loss``, ``{stage}/{task}_loss`` and every ``diag.<name>`` as
+        ``{stage}/<name>``.
 
         ``prog_bar=True``: without it a fit with the default
         ``logger: false`` shows no loss feedback at all — an added aux task
@@ -926,6 +927,11 @@ class SaltModule(lightning.LightningModule):
         self.log(f"{stage}/loss", bundle.get("loss.total"), sync_dist=sync_dist, prog_bar=True)
         for task, value in bundle.subtree("losses").items():
             self.log(f"{stage}/{task}_loss", value, sync_dist=sync_dist, prog_bar=True)
+        for key in bundle.keys():  # noqa: SIM118 - Bundle is not a Mapping
+            if key.startswith("diag."):
+                self.log(
+                    f"{stage}/{key.removeprefix('diag.')}", bundle.get(key), sync_dist=sync_dist
+                )
 
     # -- optimizer -----------------------------------------------------------------
 

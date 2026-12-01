@@ -194,9 +194,10 @@ def _first_producers(model_modules: Mapping[str, Any], mode: Mode) -> dict[str, 
 def model_sinks(
     model_modules: Mapping[str, Any], mode: Mode, *, callback_keys: Iterable[str] = ()
 ) -> list[str]:
-    """The model-plan sink anchors for one mode: TRAINING is ``loss.total`` plus
-    `callback_keys` (demand only ADDS sinks, never narrows), else every declared
-    ``preds.*`` key; raises `ConfigError` if the mode's anchor key is unproduced.
+    """The model-plan sink anchors for one mode: TRAINING is ``loss.total``, every
+    ``diag.*`` key (logged by `SaltModule`) and `callback_keys` (demand only ADDS
+    sinks, never narrows), else every declared ``preds.*`` key; raises
+    `ConfigError` if the mode's anchor key is unproduced.
     """
     produced = _first_producers(model_modules, mode)
     if mode & Mode.TRAINING:
@@ -205,7 +206,8 @@ def model_sinks(
                 f"no module produces 'loss.total' in mode {mode.name} — training plans "
                 "anchor on it; add a LossSum module"
             )
-        return list(dict.fromkeys(["loss.total", *callback_keys]))
+        diag = [key for key in produced if key.startswith("diag.")]
+        return list(dict.fromkeys(["loss.total", *diag, *callback_keys]))
     preds = [key for key in produced if _is_pred(key)]
     # the ONNX output manifest is not writer-derived — the folded OnnxExportSink
     # anchors its conversion-leaf demand itself. When no export sink demand is

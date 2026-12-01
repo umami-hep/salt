@@ -299,6 +299,18 @@ def test_model_sinks_training_with_callback_keys():
     assert sinks == ["loss.total", "preds.x"]
 
 
+def test_model_sinks_training_anchors_diag_keys():
+    """Every produced ``diag.*`` key is anchored, so the logged diagnostics stay in the plan."""
+    loss = _Stub(
+        "loss",
+        produces={
+            "loss.total": TensorSpec(shape=(), dtype="float32"),
+            "diag.a_gls_weight": TensorSpec(shape=(), kind="meta"),
+        },
+    )
+    assert model_sinks({"loss": loss}, Mode.FIT) == ["loss.total", "diag.a_gls_weight"]
+
+
 def test_model_sinks_training_missing_loss_raises():
     """No module producing ``loss.total`` in a TRAINING mode is a hard error."""
     with pytest.raises(ConfigError, match="no module produces 'loss.total'"):

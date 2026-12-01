@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 from salt.graph.bundle import Bundle
@@ -159,9 +160,11 @@ class LossGLS(LossSum):
     """Geometric-mean (GLS) combination of per-task losses -> ``loss.total``.
 
     Subclasses `LossSum` to share the ``losses.**`` framework wildcard,
-    `declare_io`, and the `collect_loss_keys`/`narrow` integration. The ONLY
-    behavioural change is the combination rule (`forward`): the n-task
-    geometric mean ``(∏ losses)^(1/n)``.
+    `declare_io`, and the `collect_loss_keys`/`narrow` integration. The
+    combination rule (`forward`) is the n-task geometric mean
+    ``(∏ losses)^(1/n)``, written as a sum with detached per-task weights
+    ``w_i = L/(n*L_i)``, which gives the same value and gradient. The weights
+    are published as ``diag.<task>_gls_weight`` for logging.
 
     GLS does NOT utilise loss weights — the geometric mean of per-task losses
     is only meaningful when no task is pre-scaled (a weighted task loss
@@ -177,6 +180,7 @@ class LossGLS(LossSum):
         self,
         losses: Sequence[str] | None = None,
         weights: Mapping[str, float] | None = None,
+        gls_weight_floor: float = 0.0,
     ) -> None:
         """Capture config; reject any per-loss weight (GLS ignores weights).
 
@@ -188,14 +192,22 @@ class LossGLS(LossSum):
         weights : Mapping[str, float] | None, optional
             Accepted only for parity with the `LossSum` signature: any entry
             != 1.0 is rejected.
+        gls_weight_floor : float, optional
+            Lower bound on each task weight, as a fraction of the uniform weight
+            ``1/n``. With a floor the total is no longer the geometric mean. By
+            default 0.0, plain GLS.
 
         Raises
         ------
         ConfigError
             If any configured weight is not 1.0 (GLS ignores weights — set
-            them to 1, or use `LossSum` for a weighted sum).
+            them to 1, or use `LossSum` for a weighted sum), or if
+            `gls_weight_floor` is negative.
         """
         super().__init__(losses=losses, weights=weights)
+        if gls_weight_floor < 0.0:
+            raise ConfigError(f"LossGLS: gls_weight_floor must be >= 0, got {gls_weight_floor}")
+        self.gls_weight_floor = float(gls_weight_floor)
         # exact == 1.0 is the faithful semantic; weights are config literals,
         # never computed values
         if bad := {k: v for k, v in self.weights.items() if v != 1.0}:
@@ -230,19 +242,48 @@ class LossGLS(LossSum):
                 f"got {offenders} (v1 modelwrapper.py:139-142)"
             )
 
+    def declare_io(self, mode: Mode) -> IO:
+        """As `LossSum`, plus one ``diag.<task>_gls_weight`` per summed loss (TRAINING only)."""
+        io = super().declare_io(mode)
+        if not (mode & Mode.TRAINING):
+            return io
+        assert self._loss_keys is not None
+        weight = TensorSpec(shape=(), kind="meta", modes=Mode.TRAINING)
+        diag = {_gls_weight_key(key): weight for key in self._active or self._loss_keys}
+        return IO(
+            requires=io.requires, produces=unflatten_spec({**flatten_spec(io.produces), **diag})
+        )
+
     def forward(self, b: Bundle, mode: Mode) -> dict[str, Tensor]:
-        """Combine the loss leaves by their geometric mean: ``(∏ losses)^(1/n)``."""
-        del mode
+        """Combine the loss leaves by their geometric mean, via detached per-task weights."""
         assert self._loss_keys is not None, "forward before declare_io narrowing"
-        # an explicit left-to-right loop, NOT `math.prod(<generator>)`: dynamo
-        # cannot reconstruct a generator that mutates its closure, and fails the
-        # whole frame back to eager rather than taking a graph break. The
-        # multiplication order is identical, so the result is bit-for-bit the same.
         keys = self._active or self._loss_keys
-        product = b.get(keys[0])
-        for key in keys[1:]:
-            product = product * b.get(key)
-        return {"loss.total": torch.pow(product, 1.0 / len(keys))}
+        losses = torch.stack([b.get(key) for key in keys])
+        with torch.no_grad():
+            # at least fp32 under mixed precision
+            mean_losses = losses.to(torch.promote_types(losses.dtype, torch.float32))
+            # the same training weights on every rank; FIT only, as streamed validation can
+            # give the ranks different batch counts
+            distributed = dist.is_available() and dist.is_initialized()
+            if mode is Mode.FIT and distributed and dist.get_world_size() > 1:
+                mean_losses = mean_losses.clone()
+                dist.all_reduce(mean_losses)
+                mean_losses /= dist.get_world_size()
+            # log space: a running product under- or overflows as the losses shrink
+            geo_mean = torch.exp(torch.log(mean_losses).mean())
+            weights = geo_mean / (len(keys) * mean_losses)
+            if self.gls_weight_floor > 0.0:
+                weights = weights.clamp_min(self.gls_weight_floor / len(keys))
+            # a zero task loss keeps the geometric mean's total of 0, with zero gradients
+            weights = torch.where(geo_mean == 0, 0.0, weights)
+        out = {_gls_weight_key(key): w for key, w in zip(keys, weights, strict=True)}
+        out["loss.total"] = (weights * losses).sum()
+        return out
+
+
+def _gls_weight_key(loss_key: str) -> str:
+    """The ``diag.`` key of a loss key's GLS weight."""
+    return f"diag.{loss_key.removeprefix('losses.')}_gls_weight"
 
 
 def _loss_key(key: str) -> str:
