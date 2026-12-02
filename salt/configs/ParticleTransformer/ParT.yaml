@@ -72,11 +72,13 @@ model:
         class_path: salt.model.modules.EdgeFeatures
         init_args:
           stream: tracks
-          features: [dR, kt, z, isSelfLoop]
+          features: [dR, kt, z]
       edge_embed:
         class_path: salt.model.modules.EdgeEmbed
         init_args:
           stream: tracks
+          # zero the embedded self pairs (i, i), as remove_self_pair in ParT
+          remove_self_pairs: true
           out_dim: &edge_embed_dim 32
           dense: {hidden_layers: [32], activation: &activation GELU}
       track_embed:
