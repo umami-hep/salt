@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from salt.data.base import Processor, Reader, RowBlock, SaltDatasetModule, WorkerCtx
+from salt.data.batch_transforms import SignFlip
 from salt.data.datamodule import SaltDataModule
 from salt.data.dataset import MODEL_VISIBLE_NAMESPACES, SaltDataset
 from salt.data.input_samples import InputSamples
@@ -52,6 +53,7 @@ __all__ = [
     "SaltDataset",
     "SaltDatasetModule",
     "SampleConfig",
+    "SignFlip",
     "StreamConfig",
     "UprootGroupConfig",
     "UprootReader",

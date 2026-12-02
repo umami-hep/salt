@@ -42,6 +42,7 @@ added.
 | `max_live_streams` | samples holding a resident block at once when `iterable`, default 2 |
 | `manifest` | `CorpusManifest` path(s), required when `iterable`; a mapping gives one path per stage |
 | `shuffle_stream` | shuffle block order and within-batch row order on the fit streaming loader, default `True` |
+| `batch_transforms` | training-time augmentations that see every stream of a batch right after it is read, such as [`salt.data.SignFlip`](../configuration.md#sign-flip-augmentation); fit split only |
 
 The streaming-specific kwargs (`iterable`, `block_rows`, `interleave_block`,
 `max_live_streams`, `manifest`, `shuffle_stream`) are covered in full in

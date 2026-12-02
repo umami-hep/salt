@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -34,6 +34,7 @@ _DERIVED_ATTRS = (
     "_guard_pending",
     "_exec_steps",
     "_boundary_keys",
+    "_batch_rng",
 )
 """Attributes rebuilt from the config by `_recompute_derived`, dropped when pickling."""
 
@@ -77,6 +78,11 @@ class _PlanRunner:
     sink_origins : Mapping[str, str] | None, optional
         Demanded-key -> demander description, used only to improve error
         messages, by default None.
+    batch_transforms : Sequence[Callable] | None, optional
+        Augmentations applied in FIT mode only, right after the reader, with the
+        protocol ``transform(raw, rng) -> raw``: `raw` is the reader's output
+        dict with every stream and `rng` a per-worker seeded
+        ``np.random.Generator``. By default None.
 
     Raises
     ------
@@ -96,6 +102,7 @@ class _PlanRunner:
         seed: int = 42,
         debug: bool = False,
         sink_origins: Mapping[str, str] | None = None,
+        batch_transforms: Sequence[Callable] | None = None,
     ) -> None:
         if sinks is None:
             raise ConfigError(
@@ -117,6 +124,7 @@ class _PlanRunner:
         self._sink_origins = dict(sink_origins) if sink_origins is not None else None
         self._seed = seed
         self._debug = debug
+        self._batch_transforms = list(batch_transforms or []) if mode is Mode.FIT else []
         # framework wiring: demand-driven producers adopt the reader's streams
         for module in modules.values():
             if isinstance(module, Labels):
@@ -145,6 +153,7 @@ class _PlanRunner:
         self._read_fields: dict[str, dict[str, str]] = self._collect_read_fields()
         self._bound_pid: int | None = None
         self._guard_pending = False
+        self._batch_rng: np.random.Generator | None = None
         self._exec_steps = tuple(
             (
                 s.name,
@@ -274,6 +283,8 @@ class _PlanRunner:
             module = step.module
             if isinstance(module, SaltDatasetModule):
                 module.bind(replace(ctx, step=step))
+        # a stream of its own, apart from the one the reader's transforms draw from
+        self._batch_rng = np.random.default_rng([ctx.seed, 1])
         self._bound_pid = pid
         self._guard_pending = True
 
@@ -296,6 +307,8 @@ class _PlanRunner:
                 produced = (
                     raw if raw is not None else module.read(rows, self._mode)  # type: ignore[attr-defined]
                 )
+                for transform in self._batch_transforms:
+                    produced = transform(produced, self._batch_rng)
             else:
                 view = ReadTrackedBundle(bundle, name, self._mode, allowed) if guard else bundle
                 produced = module.process(view, rows, self._mode)  # type: ignore[attr-defined]

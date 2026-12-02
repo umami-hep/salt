@@ -480,6 +480,35 @@ reg_multi_target:
 
 The full example, including the model and outputs blocks, is `salt/configs/regression/regression_multi_target.yaml`.
 
+### Sign-flip augmentation
+
+`salt.data.SignFlip` mirrors jets of the training split: each jet is flipped with probability `prob`, which negates the listed `variables` of the jet and of its constituents and swaps the listed `labels` values. `stream` names the jet stream, whose rows are flipped and whose labels are swapped. Every stream in `variables` needs one row per jet, and a stream or field the training does not read raises an error. An example for the GNTau tau tagger, an 11-class head with τ+ in classes 1-5 and τ− in 6-10:
+
+```yaml
+data:
+  batch_transforms:
+    - class_path: salt.data.SignFlip
+      init_args:
+        stream: jets
+        prob: 0.5
+        variables:
+          tracks:
+            - TauTracks_charge
+            - TauTracks_dPhi
+            - TauTracks_dPhiJetSeedAxis
+            - TauTracks_d0TJVA
+            - TauTracks_d0SigTJVA
+          cells:
+            - TauClusters_cls_dPhi
+          pfoneutrals:
+            - pfo_neutral_dPhi
+            - pfo_neutral_cellBased_DPHI
+        labels:
+          GNTauChargeLabel: {1: 6, 2: 7, 3: 8, 4: 9, 5: 10}
+```
+
+`data.batch_transforms` run on every training batch right after it is read, before any of `data.modules`, so a swapped label is what the tasks see. Unlike on main, the flip happens before a `ConstituentSelection` cuts and sorts the constituents.
+
 ### Reading from S3
 
 `salt.utils.file_utils.import_data_S3` fetches training data and configs from an S3 bucket: it downloads every file named in `download_files` to `download_path` and patches their paths in the config. Set up your own bucket and keys with the [CERN OpenStack project](https://clouddocs.web.cern.ch/index.html), then add a `config_s3` block under `data:`:

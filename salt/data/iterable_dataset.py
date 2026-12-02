@@ -4,7 +4,7 @@ with per-shard proportional interleaving and bounded buffers.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ class IterableSaltDataset(_PlanRunner, IterableDataset):
     since O(100-1000) GPUs times DataLoader workers is thousands of shards
     against a corpus of a few hundred files.
 
-    `modules`, `mode`, `sinks`, `seed`, `debug` and `sink_origins` are the
+    `modules`, `mode`, `sinks`, `seed`, `debug`, `sink_origins` and `batch_transforms` are the
     `_PlanRunner` constructor's, documented there. The user-facing spelling of
     the streaming knobs below is `SaltDataModule`'s (``data.block_rows`` and
     friends), which is where they are set in a config.
@@ -118,6 +118,7 @@ class IterableSaltDataset(_PlanRunner, IterableDataset):
         worker_id: int | None = None,
         debug: bool = False,
         sink_origins: Mapping[str, str] | None = None,
+        batch_transforms: Sequence[Callable] | None = None,
     ) -> None:
         if batch_size < 1:
             raise ConfigError(f"batch_size must be >= 1, got {batch_size}")
@@ -127,7 +128,15 @@ class IterableSaltDataset(_PlanRunner, IterableDataset):
             raise ConfigError(f"interleave_block must be >= 1, got {interleave_block}")
         if max_live_streams is not None and max_live_streams < 1:
             raise ConfigError(f"max_live_streams must be >= 1, got {max_live_streams}")
-        super().__init__(modules, mode, sinks, seed=seed, debug=debug, sink_origins=sink_origins)
+        super().__init__(
+            modules,
+            mode,
+            sinks,
+            seed=seed,
+            debug=debug,
+            sink_origins=sink_origins,
+            batch_transforms=batch_transforms,
+        )
         self.batch_size = int(batch_size)
         self.epoch = int(epoch)
         self.shuffle = bool(shuffle)
