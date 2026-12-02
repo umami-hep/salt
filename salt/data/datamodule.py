@@ -7,7 +7,7 @@ staging.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -200,6 +200,10 @@ class SaltDataModule(lightning.LightningDataModule):
     shuffle_stream : bool, optional
         Shuffle block order and within-batch row order on the fit streaming
         loader, by default True. Val/test always stream in order.
+    batch_transforms : Sequence[Callable] | None, optional
+        Training-time augmentations that see every stream of a batch right
+        after it is read, such as `salt.data.SignFlip`; applied to the fit
+        split only, before any processor. By default None.
 
     Raises
     ------
@@ -234,6 +238,7 @@ class SaltDataModule(lightning.LightningDataModule):
         max_live_streams: int | None = 2,
         manifest: str | Path | Mapping[str, str | Path] | None = None,
         shuffle_stream: bool = True,
+        batch_transforms: Sequence[Callable] | None = None,
     ) -> None:
         super().__init__()
         # a None module entry (config-file or CLI override) deletes the module.
@@ -283,6 +288,7 @@ class SaltDataModule(lightning.LightningDataModule):
         self.multiprocessing_context = multiprocessing_context
         self.seed = seed
         self.debug = debug
+        self.batch_transforms = list(batch_transforms or [])
         self.iterable = bool(iterable)
         self.block_rows = block_rows
         self.interleave_block = int(interleave_block)
@@ -440,6 +446,7 @@ class SaltDataModule(lightning.LightningDataModule):
         }
         common = {"mode": mode, "sinks": self._sinks, "seed": self.seed, "debug": self.debug}
         common["sink_origins"] = (self._sink_origins or {}).get(mode)
+        common["batch_transforms"] = self.batch_transforms
         if not self.iterable:
             return SaltDataset(modules, **common)
         # Streaming: shuffle and drop-last are FIT-only. Val/test stream in
