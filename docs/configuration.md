@@ -556,6 +556,8 @@ At inference time the component with the largest mixture weight is selected and 
     input_name: jets
     targets: HadronConeExclTruthLabelPt
     n_components: 8
+    ordering: sigma          # optional: soft slot-identifiability penalty (default: null, off)
+    ordering_weight: 0.1  # penalty strength (default: 0.1)
     norm_params: { mean: 1.0, std: 1.0 }
     dense_config:
       input_size: *embed_dim
@@ -566,6 +568,11 @@ At inference time the component with the largest mixture weight is selected and 
 
 Exactly one target is supported per task instance.
 See [`regression_mdn.yaml`](https://gitlab.cern.ch/aft/algorithms/salt/-/blob/main/salt/configs/regression/regression_mdn.yaml) for a complete example.
+
+The mixture NLL is invariant under permutations of the components, so the slots carry no fixed meaning across examples.
+The optional `ordering` argument adds a soft identifiability penalty to the loss, `ordering_weight * sum_k relu(key_{k+1} - key_k)`, which is zero exactly when the chosen key is monotonic: `pi` promotes descending mixture weights (slot 0 = dominant peak), `mu` promotes ascending means (slot k = k-th candidate), and `sigma` promotes ascending widths (slot 0 = sharpest component).
+It defaults to `None` (off); `ordering_weight` defaults to `0.1`. A given `ordering_weight` does not mean the same thing for every key: the `pi` penalty is bounded (0 to 1 per adjacent pair), while `mu` and `sigma` are in scaled-target units, unbounded, and grow with the number of components. Therefore, user needs to retune `ordering_weight` when changing `ordering` or `n_components`. The penalty is logged on its own as `<task>_ordering_penalty`, so the bare `<task>_loss` (which now includes the penalty) stays decomposable and comparable with runs that have ordering off.
+The penalty only shapes the slot assignment during training, it does not change the set of distributions the mixture can represent.
 
 #### MaskFormer
 

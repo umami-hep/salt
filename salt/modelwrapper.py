@@ -415,6 +415,13 @@ class ModelWrapper(lightning.LightningModule):
         for t, loss_value in loss.items():
             n = f"{stage}/{t}_loss" if "loss" not in t else f"{stage}/{t}"
             self.log(n, loss_value, **kwargs)
+        # a task may fold a regulariser into its loss (e.g. the MDN ordering
+        # penalty); log it on its own so the bare '<task>_loss' stays comparable.
+        # 'getattr' guards callers that log without a model attached (e.g. tests).
+        for task in getattr(getattr(self, "model", None), "tasks", []):
+            penalty = getattr(task, "ordering_penalty_value", None)
+            if penalty is not None:
+                self.log(f"{stage}/{task.name}_ordering_penalty", penalty, **kwargs)
         # effective per-task gradient weights, empty unless running under DWA
         for t_name, weight in self._dwa_weights.items():
             self.log(f"{stage}/{t_name}_dwa_weight", weight, **kwargs)

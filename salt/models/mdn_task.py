@@ -116,14 +116,29 @@ class MixtureDensityTask(RegressionTask):
         Key of a per-sample weight in 'labels[input_name]'.
     eps : float, optional
         Numerical-stability constant for the variance. The default is 1e-6.
+    ordering : str | None, optional
+        Soft component-identifiability penalty added to the loss (the mixture
+        NLL is permutation-invariant in the components, so slot identity is
+        otherwise meaningless across examples). 'pi' promotes descending
+        mixture weights (slot 0 = dominant peak), 'mu' ascending means (slot k
+        = k-th candidate along the target axis), 'sigma' ascending widths
+        (slot 0 = sharpest component). 'None' (default) disables it.
+    ordering_weight : float, optional
+        Scalar multiplier of the ordering penalty. The default is 0.1. The same
+        value means different things per key: the 'pi' penalty is bounded (0 to
+        1 per adjacent pair), while 'mu' and 'sigma' are in scaled-target units,
+        unbounded, and grow with 'n_components' -- retune it when changing
+        'ordering' or 'n_components'. The penalty is added to the NLL before the
+        task 'weight' and logged separately as '<task>_ordering_penalty'.
 
     Raises
     ------
     TypeError
         If 'loss' is provided but is not a 'MixtureGaussianNLLLoss'.
     ValueError
-        If 'n_components < 1', more than one target is configured, or
-        'dense_config.output_size != 3 * n_components'.
+        If 'n_components < 1', more than one target is configured,
+        'dense_config.output_size != 3 * n_components', or 'ordering' is not
+        one of None, 'pi', 'mu', 'sigma'.
     """
 
     def __init__(
@@ -141,6 +156,8 @@ class MixtureDensityTask(RegressionTask):
         custom_output_names: list[str] | str | None = None,
         sample_weight: str | None = None,
         eps: float = 1e-6,
+        ordering: str | None = None,
+        ordering_weight: float = 0.1,
     ):
         if loss is None:
             loss = MixtureGaussianNLLLoss(eps=eps)
@@ -173,7 +190,16 @@ class MixtureDensityTask(RegressionTask):
             sample_weight=sample_weight,
         )
         self.n_components = n_components
+        self.ordering = ordering
+        self.ordering_weight = ordering_weight
+        # detached weighted penalty from the last forward, logged on its own by
+        # 'ModelWrapper.log_losses'; stays 'None' until a forward with ordering runs
+        self.ordering_penalty_value: Tensor | None = None
 
+        if ordering not in {None, "pi", "mu", "sigma"}:
+            raise ValueError(
+                f"{self.name}: ordering must be None, 'pi', 'mu' or 'sigma', got {ordering!r}"
+            )
         if n_components < 1:
             raise ValueError(f"{self.name}: n_components must be >= 1, got {n_components}")
         if len(self.targets) != 1:
@@ -244,9 +270,66 @@ class MixtureDensityTask(RegressionTask):
         if targets is not None:
             means, raw_vars, logits = preds.tensor_split(3, -1)
             loss = self.mixture_nan_loss(means, raw_vars, logits, targets, targets_dict)
+            if self.ordering is not None:
+                # add the penalty to the NLL *before* '* self.weight', so 'weight'
+                # scales this task's whole loss, as it does for every other task
+                penalty = self.ordering_weight * self.ordering_penalty(
+                    means, raw_vars, logits, targets
+                )
+                loss = loss + penalty
+                # stash the weighted contribution so it can be logged separately;
+                # the NLL is then recoverable as '<task>_loss - <task>_ordering_penalty'
+                self.ordering_penalty_value = (self.weight * penalty).detach()
             loss = loss * self.weight
 
         return preds, loss
+
+    def ordering_penalty(
+        self, means: Tensor, raw_vars: Tensor, logits: Tensor, targets: Tensor
+    ) -> Tensor:
+        """Soft penalty promoting a consistent component enumeration across examples.
+
+        The mixture NLL is invariant under permutations of the components, so
+        without forced ordering the slots carry no fixed meaning. This function
+        adds a penalty that is non zero when the chosen key is not monotonic,
+        and exactly zero when the chosen key is monotonic:
+
+        'pi': penalize adjacent inversions of the mixture weights,
+        'sum_k relu(pi_{k+1} - pi_k)' -- zero when slot 0 carries the largest
+        weight, slot 1 the next, etc. (descending pi).
+        'mu': the same hinge on '-mu' -- zero when the means are ascending
+        (slot k = k-th candidate along the target axis).
+        'sigma': the same hinge on '-sigma' -- zero when the component widths
+        are ascending (slot 0 = sharpest component), with
+        'sigma_k = sqrt(softplus(raw_var_k) + eps)' as in the loss.
+        Rows with NaN (padded) targets are excluded, mirroring the NLL masking.
+
+        Parameters
+        ----------
+        means : Tensor
+            Component means, shape '[..., K]' (scaled target space).
+        raw_vars : Tensor
+            Pre-softplus component variances, shape '[..., K]'.
+        logits : Tensor
+            Mixture weight logits, shape '[..., K]'.
+        targets : Tensor
+            Targets, shape '[..., 1]'; NaN entries mark padded rows.
+
+        Returns
+        -------
+        Tensor
+            Scalar mean hinge penalty over valid rows (0 if none valid).
+        """
+        if self.ordering == "pi":
+            key = torch.softmax(logits.float(), dim=-1)  # descending pi
+        elif self.ordering == "mu":
+            key = -means.float()  # ascending mu
+        else:  # "sigma"
+            key = -torch.sqrt(nn.functional.softplus(raw_vars.float()) + self.loss.eps)  # asc sigma
+        pen = torch.relu(key[..., 1:] - key[..., :-1]).sum(-1, keepdim=True)  # [..., 1]
+        valid = ~torch.isnan(targets)
+        pen = pen[valid]
+        return pen.mean() if pen.numel() else torch.zeros((), device=means.device)
 
     def mixture_nan_loss(
         self,
