@@ -135,3 +135,121 @@ def test_run_inference_is_float_and_backend_agnostic_dtype():
     out = task.run_inference(PREDS.double())
     assert out.dtype == torch.float32
     assert not np.isnan(out.numpy()).any()
+
+
+# ---- ordering penalty (soft component-identifiability) --------------------
+# preds layout is [means (K) | raw_vars (K) | logits (K)], K = 3. Only the
+# relevant third is set per test; the others stay zero.
+VALID = torch.zeros(1, 1)  # one non-NaN target row
+
+
+def _split(preds: torch.Tensor):
+    return preds.tensor_split(3, -1)
+
+
+def test_ordering_defaults_to_off():
+    task = make_task()
+    assert task.ordering is None
+    assert task.ordering_weight == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("bad", ["Pi", "weights", "descending", ""])
+def test_ordering_invalid_value_raises(bad):
+    with pytest.raises(ValueError, match="ordering must be"):
+        make_task(ordering=bad)
+
+
+def test_sigma_ordering_penalty_zero_when_widths_ascending():
+    # raw_vars ascending -> sigma ascending -> slot 0 sharpest -> no penalty.
+    task = make_task(ordering="sigma")
+    preds = torch.tensor([[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+
+
+def test_sigma_ordering_penalty_positive_when_widths_descending():
+    task = make_task(ordering="sigma")
+    preds = torch.tensor([[0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    assert pen.item() > 0.0
+
+
+def test_pi_ordering_penalty_zero_when_weights_descending():
+    task = make_task(ordering="pi")
+    preds = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 2.0, 1.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+
+
+def test_pi_ordering_penalty_positive_when_weights_ascending():
+    # ascending logits -> ascending pi -> slot 0 is not the dominant mode -> penalty.
+    task = make_task(ordering="pi")
+    preds = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    assert pen.item() > 0.0
+
+
+def test_mu_ordering_penalty_zero_when_means_ascending():
+    task = make_task(ordering="mu")
+    preds = torch.tensor([[1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+
+
+def test_mu_ordering_penalty_positive_when_means_descending():
+    # descending means -> not the intended ascending slot order -> penalty.
+    task = make_task(ordering="mu")
+    preds = torch.tensor([[3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    pen = task.ordering_penalty(*_split(preds), VALID)
+    assert pen.item() > 0.0
+
+
+def test_ordering_penalty_excludes_nan_rows():
+    # row 0 would be penalised (descending sigma) but its target is NaN -> dropped;
+    # row 1 is ordered -> overall penalty is zero.
+    task = make_task(ordering="sigma")
+    preds = torch.tensor(
+        [
+            [0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0],
+        ]
+    )
+    targets = torch.tensor([[float("nan")], [0.0]])
+    pen = task.ordering_penalty(*_split(preds), targets)
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+
+
+def test_ordering_loss_equals_nll_plus_weighted_penalty():
+    # exact identity: with ordering on, loss = (NLL + ordering_weight * penalty) * weight.
+    # subtracting the identical un-ordered task's loss must leave exactly the weighted
+    # penalty -- a looser 'loss_ord >= loss_base' would also pass if the penalty were
+    # never added. The non-unit 'weight' also guards that the penalty is added *before*
+    # '* self.weight' (otherwise the delta would miss the 'weight' factor).
+    torch.manual_seed(0)
+    x = torch.randn(4, 8)
+    targets_dict = {"jets": {"TruthJetPVz": torch.randn(4)}}
+    ow = 0.3
+    base = make_task(norm_params=dict(NORM), weight=2.0)
+    ordered = make_task(norm_params=dict(NORM), weight=2.0, ordering="sigma", ordering_weight=ow)
+    ordered.load_state_dict(base.state_dict())  # identical weights -> identical preds
+    preds_base, loss_base = base(x, targets_dict)
+    preds_ord, loss_ord = ordered(x, targets_dict)
+    torch.testing.assert_close(preds_base, preds_ord)
+    means, raw_vars, logits = preds_ord.tensor_split(3, -1)
+    pen = ordered.ordering_penalty(means, raw_vars, logits, ordered.get_targets(targets_dict))
+    assert pen.item() > 0.0  # inputs are genuinely mis-ordered, so the check has teeth
+    torch.testing.assert_close(loss_ord - loss_base, ordered.weight * ow * pen)
+
+
+def test_ordering_penalty_value_logged_matches_weighted_penalty():
+    # the stashed value used for separate logging equals weight * ordering_weight * penalty.
+    torch.manual_seed(0)
+    x = torch.randn(4, 8)
+    targets_dict = {"jets": {"TruthJetPVz": torch.randn(4)}}
+    ow = 0.3
+    task = make_task(norm_params=dict(NORM), weight=2.0, ordering="sigma", ordering_weight=ow)
+    assert task.ordering_penalty_value is None  # unset before any forward
+    preds, _ = task(x, targets_dict)
+    means, raw_vars, logits = preds.tensor_split(3, -1)
+    pen = task.ordering_penalty(means, raw_vars, logits, task.get_targets(targets_dict))
+    torch.testing.assert_close(task.ordering_penalty_value, task.weight * ow * pen)
