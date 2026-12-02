@@ -17,6 +17,8 @@ from salt.graph.executor import Executor
 from salt.graph.spec import GraphModule, Mode
 from salt.model.modules import (
     Concat,
+    EdgeEmbed,
+    EdgeFeatures,
     GlobalAttentionPooling,
     Normaliser,
     Split,
@@ -277,6 +279,75 @@ def test_clamped_normaliser_is_clamped_in_the_export(tmp_path):
         jets = np.full((1, len(JET_VARIABLES)), outlier, dtype=np.float32)
         scores.append(session.run(None, {"jet_features": jets, "track_features": tracks})[:3])
     np.testing.assert_array_equal(scores[0], scores[1])
+
+
+def test_edge_model_with_edge_norm_and_remove_self_pairs_matches_torch(tmp_path):
+    """ONNX export of an edge model with edge_norm and remove_self_pairs matches PyTorch."""
+    torch.manual_seed(42)
+    write_parity_norm_dict(tmp_path / "norm_dict.yaml", tmp_path / "class_dict.yaml")
+    dense = {"hidden_layers": [16], "activation": "ReLU"}
+    features = ["dR", "absdphi"]
+    modules: dict[str, GraphModule] = {
+        "norm": Normaliser(
+            norm_dict=tmp_path / "norm_dict.yaml", streams=["jets", "tracks"], global_object="jets"
+        ),
+        "edge_features": EdgeFeatures(
+            stream="tracks",
+            features=features,
+            edge_norm={f: {"mean": 0.5, "std": 2.0} for f in features},
+        ),
+        "edge_embed": EdgeEmbed(stream="tracks", out_dim=8, dense=dense, remove_self_pairs=True),
+        "track_embed": StreamEmbed(
+            stream="tracks", out_dim=16, dense=dense, context=["normed.jets"]
+        ),
+        "concat": Concat(streams=["tracks"]),
+        "encoder": TransformerEncoder(
+            dim=16,
+            num_layers=1,
+            out_dim=16,
+            edges="edges.tracks_emb",
+            edge_embed_dim=8,
+            update_edges=True,
+            attention={"num_heads": 2},
+            dense={"activation": "ReLU", "gated": False},
+        ),
+        "pool": GlobalAttentionPooling(input="encoded.seq", out="pooled.global"),
+        "jets_classification": ClassificationTaskModule(
+            stream="jets",
+            label="flavour_label",
+            class_names=["bjets", "cjets", "ujets"],
+            input="pooled.global",
+            dense=dense,
+        ),
+        "jet_probs": RunTaskOutput(tasks=["jets_classification"], modes=["export"]),
+        "onnx_export": OnnxExportSink(),
+    }
+    for name, module in modules.items():
+        module.name = name
+    variables = {"jets": list(JET_VARIABLES), "tracks": list(TRACK_VARIABLES)}
+    export_cfg = ExportConfig(
+        model_name="EdgeModel",
+        inputs=[
+            ExportInput(port="inputs.jets", name="jet_features"),
+            ExportInput(
+                port="inputs.tracks", name="track_features", sequence=True, dyn_axis="n_tracks"
+            ),
+        ],
+    )
+    bind_producers(modules)
+    plan = compile_onnx_plan(modules, resolve_export_config(export_cfg, "edges"), variables)
+    bind_all(modules, resolve_bind_schema([plan]))
+    modules["norm"].materialise()
+    result = export_graph(modules, export_cfg, variables, tmp_path / "edges.onnx", run_name="edges")
+    check = check_onnx(
+        result.adapter,
+        result.onnx_path,
+        trials=2,
+        float_rtol=1e-6,
+        float_atol=1e-6,
+        lengths_grid=SWEEP,
+    )
+    assert check.passed, check.failures
 
 
 # the two-dynamic-axes Split grid

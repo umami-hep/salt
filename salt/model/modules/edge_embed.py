@@ -6,8 +6,7 @@ Also holds the edge-feature computation helpers (`check_edge_config`,
 
 from __future__ import annotations
 
-import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -32,6 +31,7 @@ _EDGE_FEATURES: dict[str, tuple[str, ...]] = {
     "dR": (),
     "z": ("pt",),
     "kt": ("pt",),
+    "absdphi": (),
     "subjetIndex": ("subjetIndex",),
     "isSelfLoop": (),
     "mass": ("pt", "eta", "phi", "energy"),
@@ -39,7 +39,7 @@ _EDGE_FEATURES: dict[str, tuple[str, ...]] = {
 """Recognised edge-feature names -> the input variables each needs (besides the angular
 pair of `_ANGULAR_FEATURES`). EdgeFeatures rejects anything outside this set at config time."""
 
-_ANGULAR_FEATURES = frozenset({"dR", "kt"})
+_ANGULAR_FEATURES = frozenset({"dR", "kt", "absdphi"})
 """Features built from pairwise eta/phi differences: from ``eta``/``phi``, or from the
 jet-relative ``deta``/``dphi`` when those are absent (the jet-axis offset cancels)."""
 
@@ -61,7 +61,7 @@ def check_edge_config(
     angular = not _ANGULAR_FEATURES.isdisjoint(edge_features)
     if angular and not ({"eta", "phi"} <= available or {"deta", "dphi"} <= available):
         raise ValueError(
-            "Edge features 'dR'/'kt' require either 'eta'+'phi' or 'deta'+'dphi' to be specified."
+            "Edge features 'dR'/'kt'/'absdphi' require either 'eta'+'phi' or 'deta'+'dphi'."
         )
 
 
@@ -70,7 +70,7 @@ def calculate_edge_features(
     indices_map: dict[str, int],
     variables: list[str],
 ) -> Tensor:
-    """Compute pairwise dR/kt/z/subjetIndex/isSelfLoop/mass edge features -> ``[B, N, N, F]``."""
+    """Compute the pairwise edge features named in `variables` -> ``[B, N, N, F]``."""
     ebatch = torch.zeros(
         (batch.shape[0], batch.shape[1], batch.shape[1], len(variables)),
         dtype=batch.dtype,
@@ -87,12 +87,12 @@ def calculate_edge_features(
         return v.unsqueeze(2).expand(-1, -1, batch.shape[1])
 
     # intermediate quantities
-    if "dR" in variables or "kt" in variables:
+    if not _ANGULAR_FEATURES.isdisjoint(variables):
         # pairwise differences are reference-invariant: jet-relative deta/dphi give the same result
         eta_key = "eta" if "eta" in indices_map else "deta"
         phi_key = "phi" if "phi" in indices_map else "dphi"
         dphi = row(var(phi_key)) - col(var(phi_key))
-        dphi -= (dphi > math.pi).type_as(dphi) * 2 * math.pi
+        dphi = torch.atan2(torch.sin(dphi), torch.cos(dphi))
         deta = row(var(eta_key)) - col(var(eta_key))
     if "kt" in variables or "z" in variables:
         pt_min = torch.minimum(row(var("pt")), col(var("pt")))
@@ -112,6 +112,8 @@ def calculate_edge_features(
             )
         elif variable == "z":
             ebatch[:, :, :, i] = torch.log(pt_min / (row(var("pt")) + col(var("pt"))))
+        elif variable == "absdphi":
+            ebatch[:, :, :, i] = dphi.abs()
         elif variable == "isSelfLoop":
             ebatch[:, :, :, i] = (
                 torch.eye(batch.shape[1], dtype=ebatch.dtype, device=batch.device)
@@ -154,6 +156,7 @@ class EdgeFeatures(SaltModelModule):
         features: Sequence[str],
         out: str | None = None,
         input: str | None = None,  # noqa: A002 - YAML surface name
+        edge_norm: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
         """Capture config only (no schema/data access here).
 
@@ -163,20 +166,24 @@ class EdgeFeatures(SaltModelModule):
             The stream whose pairwise edges are built (``inputs.<stream>``).
         features : Sequence[str]
             Edge feature names, in produced column order — any of
-            ``{"dR", "z", "kt", "subjetIndex", "isSelfLoop", "mass"}``.
+            ``{"dR", "z", "kt", "absdphi", "subjetIndex", "isSelfLoop", "mass"}``.
             Required input variables are checked at `bind` against the
-            resolved fields; ``dR``/``kt`` use ``eta``/``phi``, or the
-            jet-relative ``deta``/``dphi`` when those are absent.
+            resolved fields; ``dR``/``kt``/``absdphi`` use ``eta``/``phi``, or
+            the jet-relative ``deta``/``dphi`` when those are absent.
         out : str | None, optional
             Produced edge key, by default ``edges.<stream>``.
         input : str | None, optional
             Raw input key override, by default ``inputs.<stream>``.
+        edge_norm : Mapping[str, Mapping[str, float]] | None, optional
+            Per-feature ``mean`` and ``std`` that standardise each edge
+            feature, one entry per feature, by default None.
 
         Raises
         ------
         ConfigError
             If `features` names an unrecognised edge feature (empty or
-            duplicated `features` are rejected the same way).
+            duplicated `features` are rejected the same way), or `edge_norm`
+            misses a feature or has a non-finite or zero ``mean``/``std``.
         """
         super().__init__()
         self.features = _checked_streams(features, "EdgeFeatures", "features")
@@ -189,6 +196,18 @@ class EdgeFeatures(SaltModelModule):
         self.out_key = out if out is not None else f"edges.{stream}"
         self.input_key = input if input is not None else f"inputs.{stream}"
         self.indices_map: dict[str, int] | None = None
+        self.edge_norm = edge_norm is not None
+        if edge_norm is not None:
+            if missing := set(self.features) - set(edge_norm):
+                raise ConfigError(f"EdgeFeatures: missing edge_norm entries for {missing}")
+            means = [edge_norm[f]["mean"] for f in self.features]
+            stds = [edge_norm[f]["std"] for f in self.features]
+            if not torch.isfinite(torch.tensor(means + stds)).all() or 0 in stds:
+                raise ConfigError(
+                    f"EdgeFeatures: non-finite or zero edge_norm values in {edge_norm}"
+                )
+            self.register_buffer("e_means", torch.tensor(means))
+            self.register_buffer("e_stds", torch.tensor(stds))
 
     def declare_io(self, mode: Mode) -> IO:
         """Declare raw ``inputs``/``masks.<stream>`` -> ``edges.<stream>`` ``[B,T,T,E]``."""
@@ -221,7 +240,10 @@ class EdgeFeatures(SaltModelModule):
         del mode
         assert self.indices_map is not None, "forward before bind()"
         x = b.get(self.input_key)
-        return {self.out_key: calculate_edge_features(x, self.indices_map, list(self.features))}
+        edges = calculate_edge_features(x, self.indices_map, list(self.features))
+        if self.edge_norm:
+            edges = (edges - self.get_buffer("e_means")) / self.get_buffer("e_stds")
+        return {self.out_key: edges}
 
 
 class EdgeEmbed(SaltModelModule):
@@ -246,6 +268,7 @@ class EdgeEmbed(SaltModelModule):
         dense: dict[str, Any] | None = None,
         input: str | None = None,  # noqa: A002 - YAML surface name
         out: str | None = None,
+        remove_self_pairs: bool = False,
     ) -> None:
         """Capture config only.
 
@@ -261,6 +284,9 @@ class EdgeEmbed(SaltModelModule):
             Edge input key override, by default ``edges.<stream>``.
         out : str | None, optional
             Produced embedded edge key, by default ``edges.<stream>_emb``.
+        remove_self_pairs : bool, optional
+            Set the embedded self pairs (i, i) to zero, as ``remove_self_pair``
+            in ParT, by default False.
 
         Raises
         ------
@@ -276,6 +302,7 @@ class EdgeEmbed(SaltModelModule):
         self.dense_cfg = dict(dense or {})
         self.input_key = input if input is not None else f"edges.{stream}"
         self.out_key = out if out is not None else f"edges.{stream}_emb"
+        self.remove_self_pairs = remove_self_pairs
         self.net: nn.Module | None = None
 
     def declare_io(self, mode: Mode) -> IO:
@@ -303,4 +330,8 @@ class EdgeEmbed(SaltModelModule):
         """Project the edge tensor through the internal `Dense` ([B,T,T,E] -> [B,T,T,D_e])."""
         del mode
         assert self.net is not None, "forward before bind()"
-        return {self.out_key: self.net(b.get(self.input_key))}
+        edge_x = self.net(b.get(self.input_key))
+        if self.remove_self_pairs:
+            eye = torch.eye(edge_x.shape[1], dtype=edge_x.dtype, device=edge_x.device)
+            edge_x = edge_x * (1 - eye)[None, :, :, None]
+        return {self.out_key: edge_x}
