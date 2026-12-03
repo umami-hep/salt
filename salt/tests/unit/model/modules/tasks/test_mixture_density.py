@@ -216,3 +216,83 @@ def test_fit_loss_sample_weight():
     loss = task.forward(b, Mode.FIT)[task.loss_key]
     nll = task.loss(*task.net(x, None).tensor_split(3, -1), ((y - 5.0) / 2.0)[:, None])
     torch.testing.assert_close(loss, (nll * w[:, None]).mean())
+
+
+# ordering penalty (soft component identifiability), main !477. Only the relevant
+# third of [means | raw_vars | logits] is set per case; the others stay zero.
+VALID = torch.zeros(1, 1)  # one non-NaN target row
+
+
+def _penalty(ordering: str, preds: list[list[float]], targets: torch.Tensor = VALID):
+    task = make_task(norm_params=NORM, ordering=ordering)
+    return task.ordering_penalty(*torch.tensor(preds).tensor_split(3, -1), targets)
+
+
+def test_ordering_defaults_to_off():
+    task = make_task(norm_params=NORM)
+    assert task.ordering is None
+    assert task.ordering_weight == pytest.approx(0.1)
+    assert task._penalty_key not in flatten_spec(task.declare_io(Mode.FIT).produces)
+
+
+@pytest.mark.parametrize("bad", ["Pi", "weights", "descending", ""])
+def test_ordering_invalid_value_raises(bad):
+    with pytest.raises(ConfigError, match="ordering must be"):
+        make_task(norm_params=NORM, ordering=bad)
+
+
+@pytest.mark.parametrize(
+    ("ordering", "ordered", "inverted"),
+    [
+        ("sigma", [0, 0, 0, 0, 1, 2, 0, 0, 0], [0, 0, 0, 2, 1, 0, 0, 0, 0]),
+        ("pi", [0, 0, 0, 0, 0, 0, 3, 2, 1], [0, 0, 0, 0, 0, 0, 1, 2, 3]),
+        ("mu", [1, 2, 3, 0, 0, 0, 0, 0, 0], [3, 2, 1, 0, 0, 0, 0, 0, 0]),
+    ],
+)
+def test_ordering_penalty_zero_when_ordered_positive_when_inverted(ordering, ordered, inverted):
+    torch.testing.assert_close(_penalty(ordering, [ordered]), torch.tensor(0.0))
+    assert _penalty(ordering, [inverted]).item() > 0.0
+
+
+def test_ordering_penalty_excludes_nan_rows():
+    # row 0 would be penalised (descending sigma) but its target is NaN -> dropped
+    preds = [[0, 0, 0, 2, 1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 2, 0, 0, 0]]
+    pen = _penalty("sigma", preds, torch.tensor([[float("nan")], [0.0]]))
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+    # no valid row at all gives 0, not NaN
+    pen = _penalty("sigma", preds, torch.full((2, 1), float("nan")))
+    torch.testing.assert_close(pen, torch.tensor(0.0))
+
+
+def _fit_outputs(**kwargs):
+    torch.manual_seed(0)
+    task = make_task(norm_params=NORM, weight=2.0, **kwargs)
+    torch.manual_seed(1)
+    b = Bundle()
+    b.set("pooled.global", torch.randn(4, 8))
+    b.set("labels.jets.TruthJetPVz", torch.randn(4))
+    return task, task.forward(b, Mode.FIT)
+
+
+def test_ordering_loss_equals_nll_plus_weighted_penalty():
+    # exact identity: loss = (NLL + ordering_weight * penalty) * weight, so the
+    # difference to the same task without ordering is the weighted penalty
+    _, base = _fit_outputs()
+    task, out = _fit_outputs(ordering="sigma", ordering_weight=0.3)
+    torch.testing.assert_close(out[task.pred_key], base[task.pred_key])
+    preds = out[task.pred_key].tensor_split(3, -1)
+    targets = task.get_targets({"jets": {"TruthJetPVz": torch.zeros(4)}})
+    pen = task.ordering_penalty(*preds, targets)
+    assert pen.item() > 0.0  # genuinely mis-ordered, so the check has teeth
+    torch.testing.assert_close(out[task.loss_key] - base[task.loss_key], 2.0 * 0.3 * pen)
+
+
+def test_ordering_penalty_published_for_logging():
+    task, out = _fit_outputs(ordering="sigma", ordering_weight=0.3)
+    produced = flatten_spec(task.declare_io(Mode.FIT).produces)
+    assert produced["diag.pvz_mdn_ordering_penalty"].modes == Mode.TRAINING
+    preds = out[task.pred_key].tensor_split(3, -1)
+    targets = task.get_targets({"jets": {"TruthJetPVz": torch.zeros(4)}})
+    expected = 2.0 * 0.3 * task.ordering_penalty(*preds, targets)
+    torch.testing.assert_close(out["diag.pvz_mdn_ordering_penalty"], expected)
+    assert not out["diag.pvz_mdn_ordering_penalty"].requires_grad

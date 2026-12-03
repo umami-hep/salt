@@ -11,7 +11,7 @@ from torch import Tensor, nn
 
 from salt.graph.bundle import Bundle
 from salt.graph.errors import ConfigError
-from salt.graph.spec import Mode
+from salt.graph.spec import IO, Mode, TensorSpec, flatten_spec, unflatten_spec
 from salt.model.modules.tasks.regression import RegressionTaskModule
 from salt.outputs.output_schema import OutputField
 
@@ -32,6 +32,12 @@ class MixtureDensityTaskModule(RegressionTaskModule):
     the uncertainty whenever rival modes exist. The H5 output also carries the mixture
     mean ``_mubar``, ``_sigmix = sqrt(Var[y])``, ``_sigfair`` and every component in raw
     order, ``_mu{k}``, ``_sigma{k}`` and ``_pi{k}``.
+
+    The mixture NLL is invariant under permutations of the components, so the slots
+    carry no fixed meaning across examples. `ordering` adds a soft penalty to the loss,
+    ``ordering_weight * sum_k relu(key_{k+1} - key_k)``, which is zero exactly when the
+    chosen key is monotonic. It only shapes the slot assignment during training, and is
+    published as ``diag.<task>_ordering_penalty`` (weighted like the loss) for logging.
 
     Parameters
     ----------
@@ -66,11 +72,22 @@ class MixtureDensityTaskModule(RegressionTaskModule):
     write_targets : bool, optional
         Also emit the unscaled target as the TEST column ``target_{task}_{target}``,
         by default True.
+    ordering : str | None, optional
+        Component-ordering penalty: ``"pi"`` promotes descending mixture weights (slot 0
+        = dominant peak), ``"mu"`` ascending means (slot k = k-th candidate along the
+        target axis), ``"sigma"`` ascending widths (slot 0 = sharpest component).
+        ``None`` (the default) disables it.
+    ordering_weight : float, optional
+        Multiplier of the ordering penalty, by default 0.1. The ``pi`` penalty is
+        bounded (0 to 1 per adjacent pair), while ``mu`` and ``sigma`` are in
+        scaled-target units, unbounded, and grow with `n_components`: retune it when
+        changing `ordering` or `n_components`.
 
     Raises
     ------
     ConfigError
-        On more than one target, ``n_components < 1``, or neither `norm_params` nor
+        On more than one target, ``n_components < 1``, an `ordering` other than None,
+        ``"pi"``, ``"mu"`` or ``"sigma"``, or neither `norm_params` nor
         `target_denominators` set, besides the `RegressionTaskModule` checks.
     """
 
@@ -91,6 +108,8 @@ class MixtureDensityTaskModule(RegressionTaskModule):
         eps: float = 1e-6,
         expose: Sequence[str] | None = None,
         write_targets: bool = True,
+        ordering: str | None = None,
+        ordering_weight: float = 0.1,
     ) -> None:
         # the mixture NLL is always per sample, so the base check of a configured
         # loss reduction does not apply: sample_weight is set after the base init
@@ -116,7 +135,15 @@ class MixtureDensityTaskModule(RegressionTaskModule):
         self.weight_label_key = f"labels.{stream}.{sample_weight}"
         self.n_components = n_components
         self.eps = eps
+        self.ordering = ordering
+        self.ordering_weight = ordering_weight
+        # the weighted penalty of the last loss, published under diag.* for logging
+        self._ordering_penalty: Tensor | None = None
         name = type(self).__name__
+        if ordering not in {None, "pi", "mu", "sigma"}:
+            raise ConfigError(
+                f"{name}: ordering must be None, 'pi', 'mu' or 'sigma', got {ordering!r}"
+            )
         if len(self.targets) != 1:
             raise ConfigError(
                 f"{name}: supports exactly one target, got {len(self.targets)} "
@@ -136,9 +163,56 @@ class MixtureDensityTaskModule(RegressionTaskModule):
         """Head output width: means, raw variances and logits, ``3 * n_components``."""
         return 3 * self.n_components
 
+    @property
+    def _penalty_key(self) -> str:
+        return f"diag.{self.name}_ordering_penalty"
+
+    def declare_io(self, mode: Mode) -> IO:
+        """As `RegressionTaskModule`, plus ``diag.<task>_ordering_penalty`` (TRAINING) when
+        `ordering` is set.
+        """
+        io = super().declare_io(mode)
+        if self.ordering is None:
+            return io
+        penalty = TensorSpec(shape=(), kind="meta", modes=Mode.TRAINING)
+        return IO(
+            requires=io.requires,
+            produces=unflatten_spec({**flatten_spec(io.produces), self._penalty_key: penalty}),
+        )
+
+    def forward(self, b: Bundle, mode: Mode) -> dict[str, Tensor]:
+        """As `RegressionTaskModule`, plus the weighted ordering penalty when it is set."""
+        out = super().forward(b, mode)
+        if self.ordering is not None and self.loss_key in out:
+            assert self._ordering_penalty is not None
+            out[self._penalty_key] = self.weight * self._ordering_penalty
+        return out
+
+    def ordering_penalty(
+        self, means: Tensor, raw_vars: Tensor, logits: Tensor, targets: Tensor
+    ) -> Tensor:
+        """Mean hinge penalty on adjacent inversions of the `ordering` key over the rows
+        with a non-NaN target (0 when none is valid).
+
+        ``pi`` penalises ``relu(pi_{k+1} - pi_k)``, ``mu`` the same hinge on ``-mu`` and
+        ``sigma`` on ``-sigma``, with ``sigma_k = sqrt(softplus(raw_var_k) + eps)`` as in
+        the loss.
+        """
+        if self.ordering == "pi":
+            key = torch.softmax(logits.float(), dim=-1)  # descending pi
+        elif self.ordering == "mu":
+            key = -means.float()  # ascending mu
+        else:  # "sigma"
+            key = -torch.sqrt(nn.functional.softplus(raw_vars.float()) + self.eps)  # asc sigma
+        pen = torch.relu(key[..., 1:] - key[..., :-1]).sum(-1, keepdim=True)  # [..., 1]
+        # a masked mean rather than pen[valid], which has a data-dependent shape
+        valid = ~torch.isnan(targets)
+        return torch.where(valid, pen, 0.0).sum() / valid.sum().clamp_min(1)
+
     def nan_loss(self, preds: Tensor, targets: Tensor, targets_dict: Mapping, **kwargs) -> Tensor:
         """Mixture NLL averaged over the non-NaN (unpadded) targets, optionally
-        sample-weighted; raises `ValueError` (eager only) when no valid target remains.
+        sample-weighted, plus the `ordering` penalty when set; raises `ValueError` (eager
+        only) when no valid target remains.
         """
         del kwargs
         assert self.loss is not None, "loss before bind()"
@@ -153,6 +227,12 @@ class MixtureDensityTaskModule(RegressionTaskModule):
                 f"{self.name}: mixture NLL is NaN. Either all targets are padded or the model "
                 "predictions are NaN."
             )
+        if self.ordering is not None:
+            # added before the task weight, so `weight` scales the whole task loss
+            means, raw_vars, logits = preds.tensor_split(3, -1)
+            penalty = self.ordering_weight * self.ordering_penalty(means, raw_vars, logits, targets)
+            self._ordering_penalty = penalty.detach()
+            loss = loss + penalty
         return loss
 
     def _descaled_preds(self, b: Bundle, mode: Mode) -> Tensor:

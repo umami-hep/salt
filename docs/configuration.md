@@ -269,8 +269,15 @@ mdn_regression:
     n_components: 4
     targets: HadronConeExclTruthLabelPt
     norm_params: {mean: 1.0, std: 1.0}
+    ordering: sigma # optional: soft slot-identifiability penalty (default: null, off)
+    ordering_weight: 0.1 # penalty strength (default: 0.1)
     dense: {hidden_layers: [128, 64, 32], activation: SiLU}
 ```
+
+The mixture NLL is invariant under permutations of the components, so the slots carry no fixed meaning across examples.
+The optional `ordering` argument adds a soft identifiability penalty to the loss, `ordering_weight * sum_k relu(key_{k+1} - key_k)`, which is zero exactly when the chosen key is monotonic: `pi` promotes descending mixture weights (slot 0 = dominant peak), `mu` promotes ascending means (slot k = k-th candidate), and `sigma` promotes ascending widths (slot 0 = sharpest component).
+It defaults to `None` (off); `ordering_weight` defaults to `0.1`. A given `ordering_weight` does not mean the same thing for every key: the `pi` penalty is bounded (0 to 1 per adjacent pair), while `mu` and `sigma` are in scaled-target units, unbounded, and grow with the number of components, so retune `ordering_weight` when changing `ordering` or `n_components`. The penalty is logged on its own as `<task>_ordering_penalty`, so the `<task>_loss` (which includes the penalty) stays decomposable and comparable with runs that have ordering off.
+The penalty only shapes the slot assignment during training: it does not change the set of distributions the mixture can represent, nor the outputs or the ONNX export.
 
 ### `outputs:`
 
