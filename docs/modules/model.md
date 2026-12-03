@@ -528,7 +528,11 @@ mixture-weight logits) and trains with
 with the largest weight. `_stddev` is that component's own sigma in the H5
 output and the spread of the whole mixture around its mean (`sigma_fair`) in
 the ONNX output; the H5 output adds the mixture summaries and every
-component, see [`model:`](../configuration.md#model).
+component, see [`model:`](../configuration.md#model). The optional
+`ordering` (`pi`, `mu` or `sigma`, default `None`) and `ordering_weight`
+(default `0.1`) add a component-ordering penalty to the training loss, which
+is also published as `diag.<task>_ordering_penalty` and logged as
+`{stage}/<task>_ordering_penalty`.
 
 #### `salt.model.modules.VertexingTaskModule`
 
