@@ -71,6 +71,18 @@ def test_decoder_layer():
     assert not x.isnan().any()
 
 
+def test_decoder_layer_self_attn_ignores_padded_queries():
+    q, kv, kv_mask = get_cross_attn_inputs(5, 10, 5, 32, 0.5)
+    mask = torch.zeros(5, 10, dtype=torch.bool)
+    mask[:, 6:] = True
+    decoder = DecoderLayer(embed_dim=32, attn_kwargs={"num_heads": 2}).eval()
+    q_changed = q.clone()
+    q_changed[mask] = torch.randn_like(q_changed[mask])
+    out = decoder(q, kv=kv, mask=mask, kv_mask=kv_mask)
+    out_changed = decoder(q_changed, kv=kv, mask=mask, kv_mask=kv_mask)
+    torch.testing.assert_close(out[~mask], out_changed[~mask])
+
+
 @pytest.mark.parametrize("num_layers", [1, 3])
 @pytest.mark.parametrize("out_dim", [None, 64])
 @pytest.mark.parametrize("num_registers", [1, 4])

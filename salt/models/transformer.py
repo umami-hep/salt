@@ -511,7 +511,7 @@ class DecoderLayer(nn.Module):
             Output tensor of shape ``[B, L, D]``.
         """
         if self.use_self_attn:
-            x = self.self_attn(x, kv_mask=mask)
+            x = self.self_attn(x, mask=mask)
         x = self.cross_attn(x, kv=kv, kv_mask=kv_mask)
         return self.dense(x)
 
