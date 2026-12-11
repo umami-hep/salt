@@ -51,11 +51,19 @@ trainer:
         max_depth: 2
 
 model:
+  optimizer_config:
+    class_path: torch.optim.AdamW
+    init_args:
+      lr: 4.0e-10
+      weight_decay: 1.0e-5
   lrs_config:
-    initial: 4e-10
-    max: 1e-6
-    end: 4e-10
-    pct_start: 0.1
+    class_path: torch.optim.lr_scheduler.OneCycleLR
+    init_args:
+      max_lr: 1.0e-6
+      pct_start: 0.1
+      div_factor: 2500.0
+      final_div_factor: 1.0
+    interval: step
 
   model:
     class_path: salt.models.R21Xbb

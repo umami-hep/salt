@@ -697,22 +697,111 @@ The loss history is stored in the checkpoint, so a resumed training carries on w
 
 #### Optimiser & Learning Rate Schedule
 
-The optimiser is selected via `model.optimizer`, one of `AdamW` (default), `lion` (requires the `lion-pytorch` package) or `HybridMuonAdamW` (Muon for the hidden weight matrices, AdamW for the remaining parameters).
+The optimiser and the learning rate (LR) scheduler are configured with two blocks under `model`, each a `class_path` (any importable class) with its constructor arguments in `init_args`:
 
-The learning rate follows a [`OneCycleLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.OneCycleLR.html) schedule configured via `model.lrs_config`:
+- `model.optimizer_config`: a `torch.optim.Optimizer`; salt passes the model parameters.
+- `model.lrs_config`: a scheduler from `torch.optim.lr_scheduler` (or any compatible class); salt passes the optimiser. It also takes the [Lightning scheduler keys](https://lightning.ai/docs/pytorch/stable/common/lightning_module.html#configure-optimizers) `interval` (`step`, the default, or `epoch`), `frequency`, `monitor` (needed by metric-driven schedulers such as `ReduceLROnPlateau`), `strict` and `name`.
+
+`salt/configs/base.yaml` defines both blocks, so every config uses AdamW with a [`OneCycleLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.OneCycleLR.html) schedule unless it sets its own:
+
+```yaml
+model:
+  optimizer_config:
+    class_path: torch.optim.AdamW
+    init_args:
+      lr: 1.0e-7
+      weight_decay: 1.0e-5
+  lrs_config:
+    class_path: torch.optim.lr_scheduler.OneCycleLR
+    init_args:
+      max_lr: 5.0e-4 # peak learning rate
+      pct_start: 0.1 # fraction of the training spent ramping up to max_lr
+      div_factor: 5000.0 # initial lr = max_lr / div_factor
+      final_div_factor: 1.0 # final lr = initial lr / final_div_factor
+    interval: step
+```
+
+A config that sets `lrs_config` (or `optimizer_config`) replaces the whole block from `base.yaml`: dicts are replaced, not merged, so always write the complete block. Write every number with a decimal point (`1.0e-7`, not `1e-7`): without it, YAML loaders such as PyYAML read the value as a string.
+
+Other optimisers are selected by their class path, e.g. [`lion_pytorch.Lion`](https://github.com/lucidrains/lion-pytorch) or `salt.optim.HybridMuonAdamW`.
+
+##### Constant (flat) learning rate
+
+To train at a constant learning rate, use a [`ConstantLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.ConstantLR.html) with `factor: 1.0` and set the learning rate in `optimizer_config.init_args.lr` (also in `base.yaml` as a commented block):
+
+```yaml
+model:
+  optimizer_config:
+    class_path: torch.optim.AdamW
+    init_args:
+      lr: 1.0e-4 # the constant learning rate
+      weight_decay: 1.0e-5
+  lrs_config:
+    class_path: torch.optim.lr_scheduler.ConstantLR
+    init_args:
+      factor: 1.0
+    interval: step
+```
+
+A cosine decay over the whole training, stepped once per epoch:
 
 ```yaml
 model:
   lrs_config:
-    initial: 1e-7 # initial learning rate
-    max: 5e-4 # peak learning rate
-    end: 1e-7 # final learning rate
-    pct_start: 0.1 # fraction of the training spent ramping up to max
-    weight_decay: 1e-5 # optimiser weight decay
-    last_epoch: -1 # set to 0 to restart the schedule when resuming a training
+    class_path: torch.optim.lr_scheduler.CosineAnnealingLR
+    init_args:
+      eta_min: 1.0e-6 # T_max is filled in automatically, see below
+    interval: epoch
 ```
 
-Only `initial` (as the starting learning rate) and `weight_decay` are passed to the optimiser itself; for `HybridMuonAdamW`, the Muon-specific hyperparameters use the defaults defined in [`salt/optim/hybrid_muon_adamw.py`](https://gitlab.cern.ch/aft/algorithms/salt/-/blob/main/salt/optim/hybrid_muon_adamw.py).
+##### Arguments filled in by salt
+
+If the scheduler accepts them and they are not set:
+
+- `total_steps` (unless both `epochs` and `steps_per_epoch` are given) and `T_max` are set from `trainer.estimated_stepping_batches` (`interval: step`) or `trainer.max_epochs` (`interval: epoch`). This is only done for `frequency: 1` and a finite training length; otherwise set them explicitly.
+- `cycle_momentum` is set to `false` when the optimiser has neither `momentum` nor `betas`.
+
+If `mup_config` is set and the [`mup`](https://github.com/microsoft/mup) package is installed, `torch.optim.AdamW` is replaced by `mup.MuAdamW`.
+
+##### Command line overrides
+
+```bash
+salt fit --config configs/GN2.yaml --model.lrs_config.init_args.max_lr 1.0e-3
+salt fit --config configs/GN2.yaml --model.optimizer_config.init_args.lr 1.0e-6
+```
+
+To change the optimiser or scheduler class, give the complete block (`class_path` and `init_args`) in a config file.
+
+??? info "Migrating from the old format"
+
+    An old configuration such as
+
+    ```yaml
+    model:
+      optimizer: AdamW
+      lrs_config:
+        initial: 1.0e-7
+        max: 5.0e-4
+        end: 1.0e-5
+        pct_start: 0.01
+        weight_decay: 1.0e-5
+    ```
+
+    becomes
+
+    ```yaml
+    model:
+      optimizer_config:
+        class_path: torch.optim.AdamW
+        init_args: {lr: 1.0e-7, weight_decay: 1.0e-5}
+      lrs_config:
+        class_path: torch.optim.lr_scheduler.OneCycleLR
+        init_args: {max_lr: 5.0e-4, pct_start: 0.01, div_factor: 5000.0, final_div_factor: 0.01}
+        interval: step
+    ```
+
+    with `lr = initial`, `div_factor = max / initial` and `final_div_factor = initial / end`.
+    Runs trained with the old format can still be evaluated (`salt test`) and exported (`to_onnx`) unchanged; only training needs the new format.
 
 #### Compiled Models
 
@@ -774,7 +863,7 @@ Salt is compatible with the muTransfer technique outline in the paper [Tensor Pr
 
 ##### Setup
 
-To setup mup, the model configuration (e.g., `GN2.yaml`) has to include the following extra-configuration setup to be placed under the `config.model` (e.g., after `model.lrs_config` and before `model.model`):
+To setup mup, the model configuration (e.g., `GN2.yaml`) has to include the following extra-configuration setup to be placed under the `config.model` (e.g., after `model.optimizer_config` / `model.lrs_config` and before `model.model`):
 
 ```yaml
 mup_config:
@@ -842,7 +931,7 @@ To leverage the existing [mup library](https://github.com/microsoft/mup), a `bas
 setup_mup -c GN2/GN2.yaml
 ```
 
-Where the `GN2.yaml` is your usual model configuration file, endowed with the following extra-configuration setup to be placed under the `config.model` (e.g., after `model.lrs_config` and before `model.model`):
+Where the `GN2.yaml` is your usual model configuration file, endowed with the following extra-configuration setup to be placed under the `config.model` (e.g., after `model.optimizer_config` / `model.lrs_config` and before `model.model`):
 
 ```yaml
 mup_config:

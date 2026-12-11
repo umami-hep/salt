@@ -1,12 +1,15 @@
+import copy
 import json
 from types import SimpleNamespace
 
+import lightning
 import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
 import torch
 import yaml
+from lightning.pytorch.cli import instantiate_module
 from onnx import TensorProto, helper
 from torch import nn
 
@@ -25,13 +28,21 @@ from salt.onnx.to_onnx import (
 )
 
 
-LRS_CONFIG = {
-    "initial": 1e-7,
-    "max": 5e-4,
-    "end": 1e-5,
-    "pct_start": 0.01,
-    "weight_decay": 1e-5,
+OPTIMIZER_CONFIG = {
+    "class_path": "torch.optim.AdamW",
+    "init_args": {"lr": 1e-7, "weight_decay": 1e-5},
 }
+LRS_CONFIG = {
+    "class_path": "torch.optim.lr_scheduler.OneCycleLR",
+    "init_args": {
+        "max_lr": 5e-4,
+        "pct_start": 0.01,
+        "div_factor": 5000.0,
+        "final_div_factor": 0.01,
+    },
+    "interval": "step",
+}
+LEGACY_LRS_CONFIG = {"initial": 1e-7, "max": 5e-4, "end": 1e-5, "pct_start": 0.01, "weight_decay": 1e-5}
 
 
 VARIABLES = {
@@ -116,6 +127,7 @@ def build_onnx_model(
     return ONNXModel(
         model=model,
         lrs_config=LRS_CONFIG,
+        optimizer_config=OPTIMIZER_CONFIG,
         global_object="event",
         norm_config={
             "norm_dict": norm_dict_path,
@@ -361,9 +373,7 @@ def test_include_latent_keeps_auxiliary_outputs_last(norm_dict_path, feature_map
 def test_include_latent_numbers_repeated_hidden_widths_uniquely(norm_dict_path, feature_map):
     tasks = nn.ModuleList([build_task("events_classification", hidden_layers=[4, 4, 4])])
 
-    onnx_model = build_onnx_model(
-        norm_dict_path, feature_map, tasks=tasks, include_latent=True
-    )
+    onnx_model = build_onnx_model(norm_dict_path, feature_map, tasks=tasks, include_latent=True)
 
     # every hidden layer here has the same width, so names must not be keyed on it
     assert onnx_model.latent_output_names == [
@@ -457,13 +467,11 @@ def test_batched_standalone_forward_preserves_batch_dimension(norm_dict_path, fe
     outputs = onnx_model(
         torch.rand(3, 2),
         torch.rand(3, 5, 2),
-        torch.tensor(
-            [
-                [False, False, False, False, False],
-                [False, False, True, True, True],
-                [False, True, True, True, True],
-            ]
-        ),
+        torch.tensor([
+            [False, False, False, False, False],
+            [False, False, True, True, True],
+            [False, True, True, True, True],
+        ]),
         torch.rand(3, 2, 1),
         torch.tensor([[False, False], [False, True], [True, True]]),
     )
@@ -595,6 +603,7 @@ def test_batched_standalone_export_matches_pytorch_over_padded_sweep(
     pt_model = ModelWrapper(
         model=onnx_model.model,
         lrs_config=LRS_CONFIG,
+        optimizer_config=OPTIMIZER_CONFIG,
         global_object="event",
         norm_config={
             "norm_dict": norm_dict_path,
@@ -626,6 +635,98 @@ def test_batched_standalone_export_matches_pytorch_over_padded_sweep(
         tasks_to_output=onnx_model.tasks_to_output,
         batched=True,
     )
+
+
+def test_old_run_checkpoint_loads_and_exports(norm_dict_path, feature_map, tmp_path):
+    # the model: block of an old run's config.yaml, as SaltCLI stores it in the checkpoint
+    init_net = {
+        "attach_global": True,
+        "variables": VARIABLES,
+        "global_object": "event",
+        "dense_config": {"output_size": 4, "hidden_layers": [4]},
+    }
+    task = {
+        "class_path": "salt.models.ClassificationTask",
+        "init_args": {
+            "name": "events_classification",
+            "input_name": "event",
+            "label": "label",
+            "class_names": ["sig", "bkg"],
+            "loss": {"class_path": "torch.nn.CrossEntropyLoss", "init_args": {"weight": None}},
+            "dense_config": {"input_size": 4, "output_size": 2, "hidden_layers": [4]},
+        },
+    }
+    model_block = {
+        "model": {
+            "class_path": "salt.models.SaltModel",
+            "init_args": {
+                "init_nets": [{"input_name": "jet", **init_net}, {"input_name": "el", **init_net}],
+                "pool_net": {
+                    "class_path": "salt.models.GlobalAttentionPooling",
+                    "init_args": {"input_size": 4},
+                },
+                "tasks": {"class_path": "torch.nn.ModuleList", "init_args": {"modules": [task]}},
+            },
+        },
+        "lrs_config": LEGACY_LRS_CONFIG,
+        "global_object": "event",
+        "optimizer": "AdamW",
+        "optimizer_kwargs": None,
+        "norm_config": {
+            "norm_dict": str(norm_dict_path),
+            "variables": VARIABLES,
+            "global_object": "event",
+            "input_map": INPUT_MAP,
+        },
+    }
+    new_keys = {k: v for k, v in model_block.items() if k not in {"optimizer", "optimizer_kwargs"}}
+    ref = instantiate_module(ModelWrapper, copy.deepcopy(new_keys))
+    ckpt_path = tmp_path / "old.ckpt"
+    torch.save(
+        {
+            "state_dict": ref.state_dict(),
+            "hyper_parameters": {
+                **copy.deepcopy(model_block),
+                "_instantiator": "lightning.pytorch.cli.instantiate_module",
+            },
+            "pytorch-lightning_version": lightning.__version__,
+            "epoch": 0,
+            "global_step": 0,
+        },
+        ckpt_path,
+    )
+    hp = torch.load(ckpt_path, weights_only=False)["hyper_parameters"]
+    assert "optimizer" in hp
+    assert "optimizer_kwargs" in hp
+    assert "class_path" not in hp["lrs_config"]
+    assert "optimizer_config" not in hp
+
+    # load as salt/onnx/to_onnx.py::main does
+    update_config(model_block)
+    pt_model = ModelWrapper.load_from_checkpoint(
+        ckpt_path, map_location=torch.device("cpu"), **model_block, weights_only=False
+    )
+    assert isinstance(pt_model, ModelWrapper)
+    onnx_model = ONNXModel.load_from_checkpoint(
+        ckpt_path,
+        onnx_feature_map=feature_map,
+        variable_map=VARIABLES,
+        map_location=torch.device("cpu"),
+        batched_standalone=True,
+        **model_block,
+    )
+    assert onnx_model.optimizer == "AdamW"
+    assert onnx_model.lrs_config == LEGACY_LRS_CONFIG
+    onnx_model.eval()
+    onnx_model.to_onnx(
+        tmp_path / "network.onnx",
+        opset_version=20,
+        input_names=onnx_model.input_names,
+        output_names=onnx_model.output_names,
+        dynamic_axes=onnx_model.dynamic_axes,
+        dynamo=False,
+    )
+    assert (tmp_path / "network.onnx").exists()
 
 
 @pytest.mark.parametrize("batched_standalone", [False, True])
@@ -878,13 +979,8 @@ def write_main_config(path, *, mf_config=None):
                     }
                 },
             },
-            "lrs_config": {
-                "initial": 1e-7,
-                "max": 5e-4,
-                "end": 1e-5,
-                "pct_start": 0.01,
-                "weight_decay": 1e-5,
-            },
+            "optimizer_config": OPTIMIZER_CONFIG,
+            "lrs_config": LRS_CONFIG,
         },
         "data": {
             "global_object": "event",

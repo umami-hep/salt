@@ -76,7 +76,8 @@ The full training state, including the state of the optimiser, is resumed.
 The logs for the resumed training will be saved in a new directory, but the epoch count will continue from
 where it left off.
 
-Note that the [`OneCycleLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.OneCycleLR.html) learning rate scheduler will set a pre-determined total number of steps in the cycle. In order to resume a training which exceeds the maximum number of epochs, using e.g. `--trainer.max_epochs <value>`, you need to re-set the `--model.lrs_config.last_epoch 0` as well.
+The state of the learning rate scheduler is resumed as well, so changes to `model.optimizer_config` or `model.lrs_config`, including a different `class_path`, do not take effect when resuming.
+For example, a [`OneCycleLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.OneCycleLR.html) schedule keeps the total number of steps it was set up with, so a resumed training cannot run past the original `--trainer.max_epochs`.
 
 ### Reproducibility
 
@@ -281,7 +282,7 @@ Here are some mitigation strategies you can try:
 - Make sure you have pulled the latest changes from `main`.
 - Make doubly sure that your inputs are finite, even apply applying normalisation.
 - Ensure you don't have unexpected non-finite labels.
-- Try lowering your max learning rate in the `lrs_config`.
+- Try lowering `max_lr` in `model.lrs_config.init_args`.
 - If you apply very large loss weights in your task configs, these might contribute to large gradients, so you can try removing any loss weights provided to your [Tasks][salt.models.TaskBase].
 - Check your training precision: if you have done the above and still have problems, you can try  `--trainer.precision=32` or `--trainer.precision=bf16-mixed`. See [here](https://lightning.ai/docs/pytorch/stable/common/trainer.html#precision) for more info. 
 - If single inputs have extreme outliers after normalisation, clamp them (see [Clamping Normalised Inputs](configuration.md#clamping-normalised-inputs)).
