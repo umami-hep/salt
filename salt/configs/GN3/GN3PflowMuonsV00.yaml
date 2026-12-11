@@ -2,14 +2,20 @@ name: GN3PflowMuonsV00
 
 model:
   # Lion GLS addition
-  optimizer: lion
   loss_mode: GLS
+  optimizer_config:
+    class_path: lion_pytorch.Lion
+    init_args:
+      lr: 2.0e-8
+      weight_decay: 1.0e-5
   lrs_config:
-    initial: 2e-8
-    max: 1e-4
-    end: 2e-6
-    pct_start: 0.01
-    weight_decay: 1e-5
+    class_path: torch.optim.lr_scheduler.OneCycleLR
+    init_args:
+      max_lr: 1.0e-4
+      pct_start: 0.01
+      div_factor: 5000.0
+      final_div_factor: 0.01
+    interval: step
 
   model:
     class_path: salt.models.SaltModel

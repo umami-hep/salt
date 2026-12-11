@@ -331,7 +331,20 @@ def test_dwa_weighting(tmp_path) -> None:
 
 
 def test_hybrid_muon_adamw(tmp_path) -> None:
-    args = ["--model.optimizer=HybridMuonAdamW"]
+    # The optimizer class is switched with a config file: jsonargparse cannot override
+    # `--model.optimizer_config.class_path` alone on the command line.
+    hybrid_path = Path(tmp_path) / "hybrid.yaml"
+    hybrid_path.write_text(
+        yaml.safe_dump({
+            "model": {
+                "optimizer_config": {
+                    "class_path": "salt.optim.HybridMuonAdamW",
+                    "init_args": {"lr": 1.0e-7, "weight_decay": 1.0e-5},
+                }
+            }
+        })
+    )
+    args = [f"--config={hybrid_path}"]
     run_combined(tmp_path, CONFIG, do_onnx=False, train_args=args)
 
 
