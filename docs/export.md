@@ -100,7 +100,7 @@ Which will rename `{name}_poldnamebjet` to `{name}_pb`, and `{name}_poldnamecjet
 You may see some warnings during export, but the `to_onnx` script will verify that there is a good level of compatability between the pytorch and ONNX model outputs, and that there are no `nan` or `0` values in the output.
 However, as a final check, you should verify the performance of your pytorch model against a version running from the TDD.
 
-First, follow the instructions [here](https://training-dataset-dumper.docs.cern.ch/configuration/#dl2-config) to dump the scores of your export model.
+First, follow the instructions [here](https://training-dataset-dumper.docs.cern.ch/configuration/#running-new-taggers) to dump the scores of your export model.
 Please take note of the following considerations when comparing Athena and Python evaluated models:
 
 - Models in Athena are evaluated with full precision inputs. Make sure to dump using the TDD at full precision (use the provided flag `--force-full-precision`).
